@@ -1,0 +1,655 @@
+import { animation } from "./gif-fixture";
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { Miniflare, convertV4MiniflareOptions } from "miniflare";
+import { randomBytes, createPrivateKey, sign, createHmac } from "node:crypto";
+import { hash, random } from "../src/common";
+import { setTimeout as wait } from "node:timers/promises";
+const origin = "https://bridge.test",
+  owner = "example_openid",
+  pass = random(),
+  secret = "whsec_" + randomBytes(32).toString("base64");
+const redirect = "https://chatgpt.com/connector_platform_oauth_redirect",
+  clientId = "https://chatgpt.com/oauth/client.json";
+const signingKey = createPrivateKey({
+  key: Buffer.concat([
+    Buffer.from("302e020100300506032b657004220420", "hex"),
+    Buffer.from("abcdefghijklmnop".repeat(2)),
+  ]),
+  format: "der",
+  type: "pkcs8",
+});
+const events: { body: string; headers: Headers }[] = [];
+const outbox: Record<string, any>[] = [];
+const png =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+const cdn = "https://test.qpic.cn/example?opaque=private";
+const gifCdn = "https://test.qpic.cn/animated?opaque=private";
+let gifFetches = 0;
+// Include enough trailing bytes to exercise an encrypted multi-row round trip.
+const original = Buffer.concat([animation, Buffer.alloc(420000, 0)]);
+let verifies = 0,
+  deliveryCode = 204;
+const config = () =>
+  convertV4MiniflareOptions({
+    workers: [
+      {
+        name: "bridge",
+        modules: true,
+        scriptPath: "dist/index.js",
+        compatibilityDate: "2026-12-17",
+        compatibilityFlags: ["nodejs_compat", "global_fetch_strictly_public"],
+        durableObjects: {
+          BRIDGE: { className: "MessageBridge", useSQLite: true },
+        },
+        bindings: {
+          app_id: "11111111",
+          app_secret: "abcdefghijklmnop",
+          BRIDGE_KEY: "f0".repeat(32),
+          PUBLIC_ORIGIN: origin,
+          QQ_OPENID: owner,
+          OWNER_PASSWORD: pass,
+        },
+        outboundService: async (req) => {
+          if (req.url === gifCdn) {
+            gifFetches++;
+            return new Response(original, {
+              status: gifFetches === 1 ? 200 : 410,
+            }) as never;
+          }
+          if (
+            req.url === cdn ||
+            req.url === "https://files.oaiusercontent.com/test"
+          )
+            return new Response(Buffer.from(png, "base64"), {
+              headers: { "Content-Type": "image/png" },
+            }) as never;
+          if (req.url === "https://api.bot.qq.com/app/getAppAccessToken")
+            return Response.json({
+              access_token: "qq-test-token",
+              expires_in: "7200",
+            }) as never;
+          if (req.url.startsWith("https://api.bot.qq.com/v2/users/")) {
+            if (req.headers.get("Authorization") !== "QQBot qq-test-token")
+              return new Response(null, { status: 403 }) as never;
+            const data = (await req.json()) as any;
+            if (req.url.endsWith("/" + owner + "/files"))
+              return Response.json(
+                data.srv_send_msg === false && data.file_data === png
+                  ? { file_info: "test-file" }
+                  : { code: 1 },
+              ) as never;
+            if (!req.url.endsWith("/" + owner + "/messages"))
+              return Response.json({ code: 2 }) as never;
+            outbox.push(data);
+            if (data.content === "timeout")
+              return new Response(null, { status: 504 }) as never;
+            return Response.json({ id: "ok" }) as never;
+          }
+          if (req.url === clientId)
+            return Response.json({
+              client_id: clientId,
+              redirect_uris: [redirect],
+              token_endpoint_auth_methods_supported: ["none"],
+            }) as never;
+          const raw = await req.text(),
+            body = JSON.parse(raw),
+            headers = new Headers(Object.fromEntries(req.headers));
+          const id = headers.get("webhook-id")!,
+            ts = headers.get("webhook-timestamp")!;
+          const expected =
+            "v1," +
+            createHmac("sha256", Buffer.from(secret.slice(6), "base64"))
+              .update(id + "." + ts + "." + raw)
+              .digest("base64");
+          if (
+            headers.get("webhook-signature") !== expected ||
+            !headers.get("X-MCP-Subscription-Id")?.startsWith("sub_")
+          )
+            return new Response(null, { status: 401 }) as never;
+          if (body.type === "verification") {
+            verifies++;
+            return Response.json({
+              challenge: req.url.endsWith("/bad") ? "wrong" : body.challenge,
+            }) as never;
+          }
+          events.push({ body: raw, headers });
+          return new Response(null, { status: deliveryCode }) as never;
+        },
+      },
+    ],
+  });
+test("workerd + SQLite Durable Object + OAuth + signed subscription and webhook", async (t) => {
+  const mf = new Miniflare(config());
+  const req = (
+    path: string,
+    body?: string,
+    headers: Record<string, string> = {},
+  ) =>
+    mf.dispatchFetch(origin + path, {
+      method: body !== undefined ? "POST" : "GET",
+      redirect: "manual",
+      headers,
+      body,
+    });
+  const form = (path: string, p: Record<string, string>) =>
+    req(path, new URLSearchParams(p).toString(), {
+      "Content-Type": "application/x-www-form-urlencoded",
+      Origin: origin,
+    });
+  let access = "",
+    refresh = "";
+  const rpc = async (method: string, params: Record<string, unknown> = {}) => {
+    const r = await req(
+      "/mcp",
+      JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      { "Content-Type": "application/json", Authorization: "Bearer " + access },
+    );
+    assert.equal(r.status, 200);
+    return (await r.json()) as any;
+  };
+  const qq = async (id: string, user = owner, kind = "C2C_MESSAGE_CREATE") => {
+    const body = JSON.stringify({
+      op: 0,
+      t: kind,
+      d: {
+        id,
+        author: { user_openid: user },
+        message_type: 102,
+        content: "问",
+        msg_elements: [{ content: "笔记" }],
+        attachments: [
+          { url: cdn, content_type: "image/png", filename: "test.png" },
+          ...(id === "msg1"
+            ? [
+                {
+                  url: gifCdn,
+                  content_type: "application/octet-stream",
+                  filename: "test.GIF",
+                },
+              ]
+            : []),
+        ],
+        timestamp: new Date().toISOString(),
+      },
+    });
+    const ts = String(Math.floor(Date.now() / 1000));
+    const sig = sign(null, Buffer.from(ts + body), signingKey).toString("hex");
+    const r = await req("/qq/webhook", body, {
+      "X-Signature-Ed25519": sig,
+      "X-Signature-Timestamp": ts,
+      "X-Bot-Appid": "11111111",
+    });
+    assert.deepEqual(await r.json(), { op: 12, d: 0 });
+  };
+  const sub = {
+    name: "message.received",
+    arguments: { user_id: owner, source: "qq" },
+    delivery: { url: "https://chatgpt.com/receiver", secret, mode: "webhook" },
+    cursor: null,
+  };
+  try {
+    await t.test(
+      "reject unauthorized, invalid origin, oversized body and missing QQ signature",
+      async () => {
+        assert.equal((await req("/mcp", "{}")).status, 401);
+        assert.equal(
+          (await req("/mcp", "{}", { Origin: "https://evil.test" })).status,
+          403,
+        );
+        assert.equal(
+          (await req("/qq/webhook", "x".repeat(530000))).status,
+          413,
+        );
+        assert.equal((await req("/qq/webhook", '{"op":0}')).status, 401);
+        assert.equal((await req("/_ingest", "{}")).status, 404);
+        assert.equal((await req("/_status")).status, 404);
+      },
+    );
+    await t.test(
+      "authorization code bound to issuer, resource and S256 verifier",
+      async () => {
+        assert.equal(
+          (
+            await req(
+              "/oauth/register",
+              JSON.stringify({ redirect_uris: ["https://example.org/oauth"] }),
+            )
+          ).status,
+          400,
+        );
+        const pkce = random();
+        const args = {
+          response_type: "code",
+          client_id: clientId,
+          redirect_uri: redirect,
+          state: random(),
+          resource: origin + "/mcp",
+          code_challenge_method: "S256",
+          code_challenge: hash(pkce),
+          scope: "messages:read",
+        };
+        const path = "/oauth/authorize?" + new URLSearchParams(args);
+        const html = await (await req(path)).text();
+        const nonce = html.match(/name="nonce" value="([^"]+)"/)?.[1];
+        assert.ok(nonce, html.slice(0, 100));
+        assert.equal(
+          (await form(path, { nonce, password: "incorrect" })).status,
+          403,
+        );
+        const r = await form(path, { nonce, password: pass });
+        assert.equal(r.status, 303);
+        const dest = new URL(r.headers.get("location")!);
+        assert.equal(dest.searchParams.get("iss"), origin);
+        assert.equal(dest.searchParams.get("state"), args.state);
+        const data = {
+          grant_type: "authorization_code",
+          resource: args.resource,
+          code: dest.searchParams.get("code")!,
+          code_verifier: pkce,
+          client_id: clientId,
+          redirect_uri: redirect,
+        };
+        assert.equal(
+          (await form("/oauth/token", { ...data, code_verifier: random() }))
+            .status,
+          400,
+        );
+        assert.equal(
+          (
+            await form("/oauth/token", {
+              ...data,
+              resource: "https://evil.test/mcp",
+            })
+          ).status,
+          400,
+        );
+        const token = (await (await form("/oauth/token", data)).json()) as any;
+        access = token.access_token;
+        refresh = token.refresh_token;
+        assert.ok(access && refresh);
+        const deny = await rpc("tools/call", {
+          name: "qq_send_text",
+          arguments: { mode: "proactive", text: "no", request_id: "deny-test" },
+        });
+        assert.equal(deny.result.isError, true);
+        assert.equal(outbox.length, 0);
+        assert.equal((await form("/oauth/token", data)).status, 400);
+      },
+    );
+    if (!access) return;
+    await t.test(
+      "MCP discovery, tools, filter rejection, failed verification",
+      async () => {
+        assert.deepEqual(
+          (await rpc("initialize", { protocolVersion: "2025-03-26" })).result
+            .capabilities.events,
+          {},
+        );
+        assert.equal(
+          (await rpc("server/discover")).result.resultType,
+          "complete",
+        );
+        assert.equal(
+          (await rpc("events/list")).result.events[0].name,
+          sub.name,
+        );
+        assert.equal(
+          (await rpc("tools/list")).result.tools[0].name,
+          "bridge_status",
+        );
+        for (const args of [
+          { source: "ilink" },
+          { user_id: "somebody" },
+          { unknown: "bad" },
+        ])
+          assert.equal(
+            (await rpc("events/subscribe", { ...sub, arguments: args })).error
+              .code,
+            -32602,
+          );
+        assert.equal(
+          (
+            await rpc("events/subscribe", {
+              ...sub,
+              delivery: { ...sub.delivery, secret: "whsec_YWJj" },
+            })
+          ).error.code,
+          -32602,
+        );
+        const invalid = await rpc("events/subscribe", {
+          ...sub,
+          delivery: { ...sub.delivery, url: "https://chatgpt.com/bad" },
+        });
+        assert.equal(invalid.error.code, -32015);
+        assert.equal(invalid.error.data.reason, "challenge_failed");
+      },
+    );
+    await t.test(
+      "subscription renews with canonical identity and bounded verification cache",
+      async () => {
+        const a = await rpc("events/subscribe", sub),
+          b = await rpc("events/subscribe", {
+            ...sub,
+            arguments: { source: "qq", user_id: owner },
+            ttlMs: 900000,
+          });
+        assert.ok(a.result, a.error?.message);
+        assert.equal(a.result.id, b.result.id);
+        assert.equal(b.result.cursor, null);
+        assert.equal(verifies, 2);
+        assert.ok(Date.parse(b.result.refreshBefore) <= Date.now() + 900000);
+      },
+    );
+    await t.test(
+      "QQ C2C filtering, dedup and actual alarm delivery",
+      async () => {
+        await qq("foreign", "other");
+        await qq("group", owner, "GROUP_AT_MESSAGE_CREATE");
+        await qq("msg1");
+        await qq("msg1");
+        for (let i = 0; i < 30 && !events.length; i++) await wait(100);
+        assert.equal(events.length, 1);
+        const evt = JSON.parse(events[0].body);
+        assert.equal(evt.eventId, events[0].headers.get("webhook-id"));
+        assert.equal(evt.name, "message.received");
+        assert.deepEqual(evt.data.parts, ["笔记"]);
+        const result = JSON.parse(
+          (await rpc("tools/call", { name: "bridge_status" })).result.content[0]
+            .text,
+        );
+        assert.equal(result.deliveries[0].n, 1);
+        assert.equal(
+          result.metrics.find((x: any) => x.k === "duplicates").n,
+          1,
+        );
+      },
+    );
+    await t.test(
+      "read actual QQ image via opaque handle, without leaking CDN URLs",
+      async () => {
+        const image_id = JSON.parse(events[0].body).data.attachments[0]
+          .image_id;
+        assert.ok(image_id && !events[0].body.includes("private"));
+        const result = (
+          await rpc("tools/call", {
+            name: "qq_read_image",
+            arguments: { image_id },
+          })
+        ).result;
+        assert.deepEqual(result.content, [
+          { type: "image", mimeType: "image/png", data: png },
+        ]);
+        assert.equal(
+          (
+            await rpc("tools/call", {
+              name: "qq_read_image",
+              arguments: { image_id: "img_" + random() },
+            })
+          ).result.isError,
+          true,
+        );
+      },
+    );
+    await t.test(
+      "GIF prefetch, original, timeline, pagination and input validation via read-only MCP",
+      async () => {
+        const image_id = JSON.parse(events[0].body).data.attachments[1]
+          .image_id;
+        assert.ok(image_id);
+        const read = async (p: Record<string, unknown> = {}) =>
+          (
+            await rpc("tools/call", {
+              name: "qq_read_image",
+              arguments: { image_id, ...p },
+            })
+          ).result;
+        for (let i = 0; i < 30 && !gifFetches; i++) await wait(50);
+        assert.equal(gifFetches, 1);
+        const first = await read();
+        assert.equal(
+          first.content[0].mimeType,
+          "image/png",
+          JSON.stringify(first.content[0]).slice(0, 100),
+        );
+        const meta = JSON.parse(first.content[1].text);
+        assert.equal(meta.original_cached, true);
+        assert.equal(meta.frame_count, 3);
+        assert.equal(meta.duration_ms, 190);
+        assert.equal(meta.original_bytes, original.length);
+        assert.equal(JSON.stringify(first).includes("private"), false);
+        const timeline = (await read({ mode: "timing" })).content;
+        assert.equal(timeline.length, 1);
+        assert.deepEqual(
+          JSON.parse(timeline[0].text).frame_delay_ms,
+          [30, 40, 120],
+        );
+        const part = await read({ start_frame: 2, count: 1 });
+        assert.equal(JSON.parse(part.content[1].text).next_frame, 3);
+        const copy = await read({ mode: "original" });
+        assert.equal(copy.content[0].mimeType, "image/gif");
+        assert.ok(Buffer.from(copy.content[0].data, "base64").equals(original));
+        for (const bad of [
+          { mode: "bad" },
+          { mode: "original", count: 2 },
+          { start_frame: 4 },
+          { start_frame: 0 },
+          { count: 10 },
+          { count: 1.5 },
+          { url: gifCdn },
+        ])
+          assert.equal((await read(bad)).isError, true);
+        assert.equal(gifFetches, 1);
+      },
+    );
+    await t.test(
+      "write scope requires separate consent, routes replies to owner and deduplicates sends",
+      async () => {
+        const pkce = random();
+        const path =
+          "/oauth/authorize?" +
+          new URLSearchParams({
+            client_id: clientId,
+            redirect_uri: redirect,
+            resource: origin + "/mcp",
+            state: random(),
+            response_type: "code",
+            code_challenge_method: "S256",
+            code_challenge: hash(pkce),
+            scope: "messages:read messages:send",
+          });
+        const page = await (await req(path)).text();
+        const nonce = page.match(/name="nonce" value="([^"]+)"/)![1];
+        assert.ok(page.includes("发送权限"));
+        const auth = await form(path, { nonce, password: pass });
+        const code = new URL(auth.headers.get("location")!).searchParams.get(
+          "code",
+        )!;
+        const token = (await (
+          await form("/oauth/token", {
+            grant_type: "authorization_code",
+            client_id: clientId,
+            redirect_uri: redirect,
+            code,
+            code_verifier: pkce,
+          })
+        ).json()) as any;
+        const original = access;
+        access = token.access_token;
+        const send = async (name: string, args: Record<string, unknown>) =>
+          JSON.parse(
+            (await rpc("tools/call", { name, arguments: args })).result
+              .content[0].text,
+          );
+        const args = {
+          mode: "reply",
+          message_id: "msg1",
+          request_id: "reply-test-1",
+        };
+        const txt = { ...args, text: "你好" };
+        assert.equal(
+          (await send("qq_send_text", { ...txt, user_id: "foreign" })).status,
+          "error",
+        );
+        assert.equal(
+          (await send("qq_send_text", { ...txt, message_id: "nonexistent" }))
+            .status,
+          "error",
+        );
+        assert.equal((await send("qq_send_text", txt)).status, "sent");
+        assert.equal((await send("qq_send_text", txt)).duplicate, true);
+        assert.equal(
+          (await send("qq_send_text", { ...txt, text: "different" })).reason,
+          "request_id_conflict",
+        );
+        assert.deepEqual(outbox, [
+          { msg_type: 0, content: "你好", msg_id: "msg1", msg_seq: 1 },
+        ]);
+        const image_id = JSON.parse(events[0].body).data.attachments[0]
+          .image_id;
+        assert.equal(
+          (
+            await send("qq_send_image", {
+              ...args,
+              request_id: "reply-test-2",
+              image_id,
+            })
+          ).status,
+          "sent",
+        );
+        assert.deepEqual(outbox[1], {
+          msg_type: 7,
+          media: { file_info: "test-file" },
+          msg_id: "msg1",
+          msg_seq: 2,
+        });
+        const file = {
+          file_id: "test-file",
+          download_url: "https://files.oaiusercontent.com/test",
+        };
+        assert.equal(
+          (
+            await send("qq_send_image", {
+              ...args,
+              request_id: "reply-test-3",
+              file,
+            })
+          ).status,
+          "sent",
+        );
+        assert.equal(
+          (await send("qq_send_text", { ...txt, request_id: "reply-test-4" }))
+            .status,
+          "sent",
+        );
+        assert.equal(
+          (await send("qq_send_text", { ...txt, request_id: "reply-test-5" }))
+            .status,
+          "error",
+        );
+        const active = {
+          mode: "proactive",
+          text: "timeout",
+          request_id: "outbound-unique",
+        };
+        assert.equal((await send("qq_send_text", active)).status, "unknown");
+        assert.equal((await send("qq_send_text", active)).duplicate, true);
+        assert.equal(outbox.length, 5);
+        assert.equal(outbox[4].msg_id, undefined);
+        access = original;
+      },
+    );
+    await t.test(
+      "transient error retries with stable event and fresh timestamp",
+      async () => {
+        deliveryCode = 503;
+        await qq("msg2");
+        for (let i = 0; i < 30 && events.length < 2; i++) await wait(100);
+        deliveryCode = 204;
+        for (let i = 0; i < 85 && events.length < 3; i++) await wait(100);
+        assert.equal(events.length, 3);
+        assert.equal(events[1].body, events[2].body);
+        assert.notEqual(
+          events[1].headers.get("webhook-timestamp"),
+          events[2].headers.get("webhook-timestamp"),
+        );
+      },
+    );
+    await t.test(
+      "idempotent unsubscribe and expiry prevent delivery",
+      async () => {
+        const d = {
+          ...sub,
+          delivery: { url: sub.delivery.url, mode: "webhook" },
+        };
+        for (let i = 0; i < 2; i++)
+          assert.deepEqual((await rpc("events/unsubscribe", d)).result, {});
+        await qq("msg3");
+        await rpc("events/subscribe", { ...sub, ttlMs: 20 });
+        await wait(180);
+        await qq("msg4");
+        await wait(300);
+        assert.equal(events.length, 3);
+      },
+    );
+    await t.test(
+      "413 drops only that event, 410 stops the subscription",
+      async () => {
+        await rpc("events/subscribe", { ...sub, arguments: { source: "qq" } });
+        const status = async () =>
+          JSON.parse(
+            (await rpc("tools/call", { name: "bridge_status" })).result
+              .content[0].text,
+          );
+        for (const code of [413, 410]) {
+          deliveryCode = code;
+          await qq("terminal-" + code);
+          let result = await status();
+          for (
+            let n = 0;
+            n < 30 &&
+            !result.deliveries.some((d: { code: number }) => d.code === code);
+            n++
+          ) {
+            await wait(100);
+            result = await status();
+          }
+          const row = result.deliveries.find(
+            (d: { code: number }) => d.code === code,
+          );
+          assert.equal(row.status, code === 410 ? "gone" : "failed");
+          assert.equal(result.subscriptions, code === 410 ? 0 : 1);
+        }
+        deliveryCode = 204;
+        await qq("after-410");
+        await wait(200);
+        assert.equal(events.length, 5);
+      },
+    );
+    await t.test("refresh and revoke invalidate future dispatch", async () => {
+      const values = {
+        grant_type: "refresh_token",
+        refresh_token: refresh,
+        client_id: clientId,
+      };
+      const tokens = (await (await form("/oauth/token", values)).json()) as any;
+      assert.ok(tokens.access_token);
+      access = tokens.access_token;
+      assert.equal((await form("/oauth/token", values)).status, 400);
+      await rpc("events/subscribe", sub);
+      assert.equal(
+        (await form("/oauth/revoke", { token: tokens.refresh_token })).status,
+        200,
+      );
+      assert.equal(
+        (await req("/mcp", "{}", { Authorization: "Bearer " + access })).status,
+        401,
+      );
+      await qq("msg5");
+      await wait(300);
+      assert.equal(events.length, 5);
+    });
+  } finally {
+    await mf.dispose();
+  }
+});

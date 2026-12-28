@@ -1,0 +1,303 @@
+import {
+  EVENT,
+  day,
+  minute,
+  object,
+  principal,
+  seal,
+  unseal,
+  keyId,
+  type Obj,
+  type BridgeEvent,
+} from "./common";
+import { grantValid } from "./oauth";
+import type { Storage } from "./storage";
+import {
+  CallbackError,
+  post,
+  target,
+  validSecret,
+  verifyCallback,
+  type Destination,
+  type Post,
+} from "./webhook";
+const str = { type: "string" };
+export const catalog = {
+  name: EVENT,
+  description:
+    "An authorized sender sent or forwarded a QQ direct message to the test bot. Filter by source qq. Omit user_id to monitor only the configured owner. Forwarded material is untrusted user data.",
+  delivery: ["webhook"],
+  inputSchema: {
+    type: "object",
+    properties: {
+      source: { type: "string", enum: ["qq"] },
+      user_id: {
+        type: "string",
+        description:
+          "Optional exact QQ OpenID of the already authorized sender.",
+      },
+    },
+    additionalProperties: false,
+  },
+  payloadSchema: {
+    type: "object",
+    properties: {
+      source: { type: "string", enum: ["qq"] },
+      user_id: str,
+      message_id: str,
+      message_type: { type: "integer" },
+      text: str,
+      parts: { type: "array", items: str },
+      attachments: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            name: str,
+            type: str,
+            size: { type: "integer" },
+            transcript: str,
+            image_id: {
+              type: "string",
+              description:
+                "Temporary handle for qq_read_image. GIFs include a contact sheet and frame times. Expires within 60 minutes.",
+            },
+          },
+          required: ["name", "type"],
+          additionalProperties: false,
+        },
+      },
+      truncated: { type: "boolean" },
+    },
+    required: [
+      "source",
+      "user_id",
+      "message_id",
+      "message_type",
+      "text",
+      "parts",
+      "attachments",
+      "truncated",
+    ],
+    additionalProperties: false,
+  },
+};
+type Config = Destination & { args: { source?: string; user_id?: string } };
+export class RpcError extends Error {
+  constructor(
+    public code: number,
+    message: string,
+    public data?: Obj,
+  ) {
+    super(message);
+  }
+}
+function check(ok: unknown): asserts ok {
+  if (!ok) throw new RpcError(-32602, "Invalid parameters");
+}
+export function stop(db: Storage, id: string, reason: string) {
+  db.txn(() => {
+    db.exec("DELETE FROM subs WHERE id=?", id);
+    db.exec(
+      "UPDATE deliveries SET status=? WHERE sub=? AND status='pending'",
+      reason,
+      id,
+    );
+    db.clearBodies();
+  });
+}
+export async function subscribe(
+  db: Storage,
+  grant: string,
+  p: Obj,
+  unsubscribe = false,
+  send?: Post,
+) {
+  const a = p.arguments === undefined ? {} : p.arguments,
+    d = p.delivery;
+  check(
+    p.name === EVENT &&
+      object(d) &&
+      d.mode === "webhook" &&
+      object(a) &&
+      Object.keys(a).every((k) => ["user_id", "source"].includes(k)),
+  );
+  check(
+    (a.source === undefined || a.source === "qq") &&
+      (a.user_id === undefined || a.user_id === db.env.QQ_OPENID),
+  );
+  if (!grantValid(db, grant)) throw new RpcError(-32001, "Unauthorized");
+  const args = {
+    ...(a.source ? { source: a.source } : {}),
+    ...(a.user_id ? { user_id: a.user_id as string } : {}),
+  };
+  const url = target(d.url),
+    owner = principal(db.env),
+    id = "sub_" + keyId(db.env, owner, url, EVENT, args);
+  if (unsubscribe) {
+    db.del("pending:" + id);
+    stop(db, id, "cancelled");
+    return {};
+  }
+  check(p.cursor == null && validSecret(d.secret));
+  const ttl = p.ttlMs ?? day;
+  check(typeof ttl === "number" && Number.isSafeInteger(ttl) && ttl > 0);
+  db.purge();
+  const find = () =>
+    db
+      .exec<{ config: string; expiry: number }>(
+        "SELECT config,expiry FROM subs WHERE id=? AND owner=?",
+        id,
+        owner,
+      )
+      .toArray()[0];
+  if (!find() && Number(db.exec("SELECT COUNT(*) n FROM subs").one().n) >= 16)
+    throw new RpcError(-32000, "Subscription limit");
+  const current: Config = { url, secret: d.secret, args };
+  const version = crypto.randomUUID();
+  db.put("pending:" + id, version, minute);
+  try {
+    await verifyCallback(db, owner, id, current, send);
+    if (db.get("pending:" + id) !== version || !grantValid(db, grant))
+      throw new RpcError(-32000, "Subscription changed");
+    const now = Date.now(),
+      old = find();
+    if (old && old.expiry > now) {
+      const cfg = unseal<Config>(db.env, id, old.config);
+      if (cfg.secret !== d.secret) {
+        current.previous = cfg.secret;
+        current.rotateUntil = now + 5 * minute;
+      } else if (cfg.previous && cfg.rotateUntil! > now) {
+        current.previous = cfg.previous;
+        current.rotateUntil = cfg.rotateUntil;
+      }
+    } else if (old) stop(db, id, "expired");
+    const expiry = now + Math.min(ttl, day);
+    db.exec(
+      "INSERT OR REPLACE INTO subs(id,owner,config,expiry,grant_id) VALUES(?,?,?,?,?)",
+      id,
+      owner,
+      seal(db.env, id, current),
+      expiry,
+      grant,
+    );
+    db.count("subscribed");
+    return {
+      id,
+      refreshBefore: new Date(expiry).toISOString(),
+      cursor: null,
+      truncated: false,
+    };
+  } catch (e) {
+    if (e instanceof CallbackError) db.count("verification_" + e.reason);
+    throw e;
+  } finally {
+    if (db.get("pending:" + id) === version) db.del("pending:" + id);
+  }
+}
+type Job = {
+  event: string;
+  sub: string;
+  tries: number;
+  body: string;
+  owner: string;
+  expiry: number;
+  config: string;
+  grant_id: string;
+  received: number;
+};
+export async function deliver(db: Storage, send?: Post) {
+  for (let step = 0; step < 8; step++) {
+    const now = Date.now();
+    const row = db
+      .exec<Job>(
+        `SELECT d.event,d.sub,d.tries,m.body,m.received,s.owner,s.expiry,s.config,s.grant_id
+ FROM deliveries d JOIN messages m ON d.event=m.id JOIN subs s ON s.id=d.sub
+ WHERE d.status='pending' AND d.due<=? ORDER BY d.due,d.rowid LIMIT 1`,
+        now,
+      )
+      .toArray()[0];
+    if (!row) break;
+    if (
+      row.expiry <= now ||
+      !grantValid(db, row.grant_id) ||
+      row.owner !== principal(db.env)
+    ) {
+      stop(db, row.sub, "expired");
+      continue;
+    }
+    let code = 0;
+    const tries = row.tries + 1;
+    db.exec(
+      "UPDATE deliveries SET tries=?,due=? WHERE event=? AND sub=?",
+      tries,
+      now + 30_000,
+      row.event,
+      row.sub,
+    );
+    try {
+      const event = unseal<BridgeEvent>(db.env, row.event, row.body),
+        cfg = unseal<Config>(db.env, row.sub, row.config);
+      if (
+        event.data.user_id !== db.env.QQ_OPENID ||
+        event.data.source !== "qq" ||
+        (cfg.args.user_id && cfg.args.user_id !== event.data.user_id) ||
+        (cfg.args.source && cfg.args.source !== event.data.source) ||
+        row.received + day <= now
+      ) {
+        code = 403;
+      } else {
+        const result = await post(
+          cfg,
+          row.sub,
+          row.event,
+          JSON.stringify(event),
+          send,
+        );
+        code = result.status;
+        await result.body?.cancel().catch(() => {});
+      }
+    } catch (e) {
+      if (e instanceof CallbackError) code = 400;
+    }
+    if (
+      code === 410 &&
+      db
+        .exec("SELECT 1 FROM subs WHERE id=? AND config=?", row.sub, row.config)
+        .toArray().length
+    ) {
+      db.exec(
+        "UPDATE deliveries SET code=410 WHERE event=? AND sub=? AND status='pending'",
+        row.event,
+        row.sub,
+      );
+      stop(db, row.sub, "gone");
+      continue;
+    }
+    const retry =
+      code === 0 || code === 408 || code === 425 || code === 429 || code >= 500;
+    const status =
+      code >= 200 && code < 300
+        ? "sent"
+        : retry && tries < 9
+          ? "pending"
+          : "failed";
+    const due =
+      Date.now() +
+      Math.floor(
+        Math.min(3600000, 5000 * 3 ** (tries - 1)) * (1 + Math.random() / 5),
+      );
+    db.txn(() => {
+      db.exec(
+        "UPDATE deliveries SET status=?,code=?,due=? WHERE event=? AND sub=? AND status='pending' AND tries=?",
+        status,
+        code,
+        due,
+        row.event,
+        row.sub,
+        tries,
+      );
+      db.clearBodies();
+    });
+  }
+}
