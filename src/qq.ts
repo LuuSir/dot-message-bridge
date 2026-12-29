@@ -13,6 +13,7 @@ import {
   type Obj,
 } from "./common";
 
+import type { FileRef } from "./files";
 import type { VoiceRef } from "./voice";
 import { mediaUrl } from "./media";
 import { allowedGroup, groupKey, chatKind, type Chat } from "./group";
@@ -126,6 +127,7 @@ export function normalize(
   images = new Map<string, string>(),
   voices = new Map<string, VoiceRef>(),
   chat: Chat = "direct",
+  files = new Map<string, FileRef>(),
 ): BridgeEvent | undefined {
   if (
     !object(d.author) ||
@@ -269,6 +271,19 @@ export function normalize(
         entry.image_id = "img_" + handle("image");
         images.set(entry.image_id, url);
         if (preview) entry.availability = "preview";
+      } else entry.availability = item.url ? "unsupported" : "missing_url";
+    } else if (
+      !/^video/i.test(type) &&
+      (filename || /^(?:file|text|application)(?:$|[\/;])/i.test(type))
+    ) {
+      if (url) {
+        entry.file_id = "doc_" + handle("file");
+        files.set(entry.file_id, {
+          url,
+          name: entry.name,
+          size: entry.size,
+          group,
+        });
       } else entry.availability = item.url ? "unsupported" : "missing_url";
     }
     data.attachments.push(entry);

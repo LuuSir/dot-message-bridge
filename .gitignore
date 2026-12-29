@@ -16,3 +16,4 @@ coverage/
 *.pfx
 *.sqlite3*
 private/
+.generated/

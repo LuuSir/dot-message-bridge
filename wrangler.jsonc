@@ -27,5 +27,12 @@
         "MessageBridge"
       ]
     }
-  ]
+  ],
+  "build": {
+    "command": "node scripts/silk.mjs",
+    "watch_dir": [
+      "src",
+      "scripts"
+    ]
+  }
 }

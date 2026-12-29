@@ -1,3 +1,6 @@
+import { decode, encode } from "silk-wasm";
+import { readdirSync } from "node:fs";
+import { sampleZip, makePDF } from "./doc-fixture";
 import { animation } from "./gif-fixture";
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -20,6 +23,7 @@ const signingKey = createPrivateKey({
   type: "pkcs8",
 });
 const events: { body: string; headers: Headers }[] = [];
+const uploads: any[] = [];
 const groupOutbox: Record<string, any>[] = [];
 const outbox: Record<string, any>[] = [];
 const png =
@@ -36,8 +40,12 @@ const config = () =>
     workers: [
       {
         name: "bridge",
-        modules: true,
-        scriptPath: "dist/index.js",
+        modules: [
+          { type: "ESModule", path: "dist/index.js" },
+          ...readdirSync("dist")
+            .filter((x) => x.endsWith(".wasm"))
+            .map((x) => ({ type: "CompiledWasm" as const, path: "dist/" + x })),
+        ],
         compatibilityDate: "2026-12-17",
         compatibilityFlags: ["nodejs_compat", "global_fetch_strictly_public"],
         durableObjects: {
@@ -56,10 +64,21 @@ const config = () =>
           OWNER_PASSWORD: pass,
         },
         outboundService: async (req) => {
-          if (req.url === "https://audio.qq.com/test.wav") {
-            const buffer = Buffer.alloc(46);
+          if (req.url === "https://audio.qq.com/only.silk") {
+            const { data } = await encode(new Uint8Array(6400), 16000);
+            return new Response(data as any) as never;
+          }
+          if (req.url === "https://files.qq.com/test.zip?token=opaque")
+            return new Response(sampleZip) as never;
+          if (req.url === "https://files.qq.com/test.pdf")
+            return new Response(makePDF()) as never;
+          if (
+            req.url === "https://audio.qq.com/test.wav" ||
+            req.url === "https://files.oaiusercontent.com/test.wav"
+          ) {
+            const buffer = Buffer.alloc(6444);
             buffer.write("RIFF");
-            buffer.writeUInt32LE(38, 4);
+            buffer.writeUInt32LE(6436, 4);
             buffer.write("WAVEfmt ", 8);
             buffer.writeUInt32LE(16, 16);
             buffer.writeUInt16LE(1, 20);
@@ -69,7 +88,12 @@ const config = () =>
             buffer.writeUInt16LE(2, 32);
             buffer.writeUInt16LE(16, 34);
             buffer.write("data", 36);
-            buffer.writeUInt32LE(2, 40);
+            buffer.writeUInt32LE(6400, 40);
+            for (let j = 0; j < 3200; j++)
+              buffer.writeInt16LE(
+                Math.round(9000 * Math.sin((j * 2 * Math.PI * 440) / 16000)),
+                44 + 2 * j,
+              );
             return new Response(buffer) as never;
           }
           if (
@@ -80,6 +104,27 @@ const config = () =>
               return new Response(null, { status: 403 }) as never;
             groupOutbox.push((await req.json()) as any);
             return Response.json({ id: "group-result" }) as never;
+          }
+          if (
+            req.url ===
+              "https://api.bot.qq.com/v2/groups/only-test-group/files" ||
+            req.url === "https://api.bot.qq.com/v2/users/" + owner + "/files"
+          ) {
+            if (req.headers.get("Authorization") !== "QQBot qq-test-token")
+              return new Response(null, { status: 403 }) as never;
+            const data = (await req.json()) as any;
+            uploads.push({ url: req.url, ...data });
+            return Response.json(
+              data.srv_send_msg === false &&
+                (data.file_type === 1
+                  ? data.file_data === png
+                  : data.file_type === 3 &&
+                    Buffer.from(data.file_data, "base64")
+                      .subarray(0, 10)
+                      .equals(Buffer.from("\x02#!SILK_V3")))
+                ? { file_info: "test-file" }
+                : { code: 1 },
+            ) as never;
           }
           if (req.url === gifCdn) {
             gifFetches++;
@@ -103,12 +148,6 @@ const config = () =>
             if (req.headers.get("Authorization") !== "QQBot qq-test-token")
               return new Response(null, { status: 403 }) as never;
             const data = (await req.json()) as any;
-            if (req.url.endsWith("/" + owner + "/files"))
-              return Response.json(
-                data.srv_send_msg === false && data.file_data === png
-                  ? { file_info: "test-file" }
-                  : { code: 1 },
-              ) as never;
             if (!req.url.endsWith("/" + owner + "/messages"))
               return Response.json({ code: 2 }) as never;
             outbox.push(data);
@@ -201,6 +240,21 @@ test("workerd + SQLite Durable Object + OAuth + signed subscription and webhook"
                   url: gifCdn,
                   content_type: "application/octet-stream",
                   filename: "test.GIF",
+                },
+                {
+                  filename: "test.zip",
+                  content_type: "file",
+                  url: "https://files.qq.com/test.zip?token=opaque",
+                },
+                {
+                  filename: "test.pdf",
+                  content_type: "application/pdf",
+                  url: "https://files.qq.com/test.pdf",
+                },
+                {
+                  filename: "test.wav",
+                  content_type: "voice",
+                  url: "https://audio.qq.com/test.wav",
                 },
               ]
             : []),
@@ -479,6 +533,43 @@ test("workerd + SQLite Durable Object + OAuth + signed subscription and webhook"
       },
     );
     await t.test(
+      "workerd file handles, archive, embedded Office and PDF",
+      async () => {
+        const tools = (await rpc("tools/list")).result.tools.map(
+          (x: any) => x.name,
+        );
+        for (const name of [
+          "qq_reply_group_image",
+          "qq_reply_group_voice",
+          "qq_send_voice",
+          "qq_read_file",
+        ])
+          assert.ok(tools.includes(name));
+        const files = JSON.parse(events[0].body).data.attachments;
+        assert.ok(!events[0].body.includes("files.qq.com"));
+        async function read(index: number, opts: Record<string, unknown> = {}) {
+          const result = (
+            await rpc("tools/call", {
+              name: "qq_read_file",
+              arguments: { file_id: files[index].file_id, ...opts },
+            })
+          ).result;
+          assert.ok(!result.isError, JSON.stringify(result));
+          return JSON.parse(result.content[0].text);
+        }
+        assert.equal((await read(2)).count, 3);
+        assert.equal(
+          (await read(2, { entry: "笔记/说明.md" })).text,
+          "你好，龙龙！",
+        );
+        assert.equal(
+          (await read(2, { entry: "lesson.docx" })).text,
+          "点心 & 茶\n第二段",
+        );
+        assert.equal((await read(3)).text, "Bridge PDF");
+      },
+    );
+    await t.test(
       "write scope requires separate consent, routes replies to owner and deduplicates sends",
       async (subtest) => {
         const pkce = random();
@@ -593,6 +684,51 @@ test("workerd + SQLite Durable Object + OAuth + signed subscription and webhook"
         assert.equal(outbox.length, 5);
         assert.equal(outbox[4].msg_id, undefined);
         await subtest.test(
+          "send a WAV as a private SILK voice note",
+          async () => {
+            const request = {
+              mode: "proactive",
+              file: {
+                file_id: "voice",
+                download_url: "https://files.oaiusercontent.com/test.wav",
+              },
+              request_id: "proactive-voice",
+            };
+            const result = await send("qq_send_voice", request);
+            assert.equal(result.status, "sent", JSON.stringify(result));
+            assert.equal(
+              (await send("qq_send_voice", request)).duplicate,
+              true,
+            );
+            assert.equal(outbox.length, 6);
+            assert.equal(outbox[5].msg_type, 7);
+            assert.equal(uploads.at(-1).file_type, 3);
+            assert.equal(uploads.at(-1).file_name, "voice.silk");
+            const audio = await decode(
+              Buffer.from(uploads.at(-1).file_data, "base64"),
+              16000,
+            );
+            // Verify decoded PCM size, the codec duration field can include padding.
+            assert.equal(audio.data.byteLength, 6400);
+            assert.ok(audio.data.some((x) => x !== 0));
+            assert.equal(
+              (await send("qq_send_voice", { ...request, text: "extra" }))
+                .status,
+              "error",
+            );
+            assert.equal(
+              (
+                await send("qq_send_voice", {
+                  mode: "proactive",
+                  text: "hi",
+                  request_id: "disabled-tts",
+                })
+              ).status,
+              "error",
+            );
+          },
+        );
+        await subtest.test(
           "signed group reply scope and voice read via MCP",
           async () => {
             const groupSub = {
@@ -615,6 +751,11 @@ test("workerd + SQLite Durable Object + OAuth + signed subscription and webhook"
                   content_type: "voice",
                   asr_refer_text: "说话",
                   voice_wav_url: "https://audio.qq.com/test.wav",
+                },
+                { url: cdn, content_type: "image/png" },
+                {
+                  url: "https://audio.qq.com/only.silk",
+                  content_type: "voice",
                 },
               ],
             };
@@ -646,6 +787,18 @@ test("workerd + SQLite Durable Object + OAuth + signed subscription and webhook"
                   arguments: params,
                 })
               ).result;
+            const decoded = await voice({
+              audio_id: data.attachments[2].audio_id,
+            });
+            assert.equal(
+              decoded.content[0].mimeType,
+              "audio/wav",
+              decoded.content[0].text,
+            );
+            assert.equal(
+              Buffer.from(decoded.content[0].data, "base64").length,
+              6444,
+            );
             const result = await voice({ audio_id });
             assert.equal(result.content[0].mimeType, "audio/wav");
             assert.equal(result.content[0].type, "audio");
@@ -689,7 +842,65 @@ test("workerd + SQLite Durable Object + OAuth + signed subscription and webhook"
                 msg_seq: 1,
               },
             ]);
-            for (let i = 2; i <= 6; i++)
+            const media = {
+              message_id: reply.message_id,
+              request_id: "group-image-1",
+            };
+            assert.equal(
+              (
+                await send("qq_reply_group_voice", {
+                  ...media,
+                  audio_id: JSON.parse(events[0].body).data.attachments[4]
+                    .audio_id,
+                })
+              ).reason,
+              "group_media_required",
+            );
+            assert.equal(
+              (await send("qq_reply_group_image", { ...media, image_id }))
+                .reason,
+              "group_media_required",
+            );
+            assert.equal(
+              (
+                await send("qq_reply_group_image", {
+                  ...media,
+                  image_id: data.attachments[1].image_id,
+                })
+              ).status,
+              "sent",
+            );
+            assert.equal(uploads.at(-1).file_type, 1);
+            assert.match(uploads.at(-1).url, /groups\/only-test-group\/files$/);
+            assert.equal(
+              (
+                await send("qq_reply_group_voice", {
+                  ...media,
+                  audio_id,
+                  request_id: "group-voice-1",
+                })
+              ).status,
+              "sent",
+            );
+            assert.equal(uploads.at(-1).file_type, 3);
+            assert.equal(
+              (
+                await send("qq_reply_group_image", {
+                  ...media,
+                  file,
+                  request_id: "group-image-2",
+                })
+              ).status,
+              "sent",
+            );
+            for (let j = 1; j < 4; j++)
+              assert.deepEqual(groupOutbox[j], {
+                msg_type: 7,
+                media: { file_info: "test-file" },
+                msg_id: "group-1",
+                msg_seq: j + 1,
+              });
+            for (let i = 5; i <= 6; i++)
               assert.equal(
                 (
                   await send("qq_reply_group", {

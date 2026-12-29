@@ -12,6 +12,8 @@ export interface Env {
   app_id: string;
   app_secret: string;
   BRIDGE_KEY: string;
+  AZURE_SPEECH_KEY?: string;
+  AZURE_SPEECH_REGION?: string;
   OWNER_PASSWORD?: string;
   QQ_OPENID?: string;
   QQ_GROUP_MODE?: string;
@@ -21,6 +23,9 @@ export interface Env {
   PUBLIC_ORIGIN: string;
   SETUP_KEY?: string;
 }
+export const hasSpeech = (env: Env) =>
+  !!env.AZURE_SPEECH_KEY &&
+  /^[a-z][a-z0-9]{1,31}$/.test(env.AZURE_SPEECH_REGION ?? "");
 export const EVENT = "message.received";
 export const minute = 60_000,
   day = 1440 * minute;
@@ -131,6 +136,7 @@ export type Message = {
     size?: number;
     transcript?: string;
     image_id?: string;
+    file_id?: string;
     audio_id?: string;
     element?: string;
     availability?:

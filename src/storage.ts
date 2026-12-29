@@ -1,6 +1,7 @@
 import {
   keyId,
   day,
+  hasSpeech,
   minute,
   principal,
   random,
@@ -15,12 +16,14 @@ import {
   type Obj,
   object,
 } from "./common";
+import type { FileRef } from "./files";
 import type { VoiceRef } from "./voice";
 import { preserveGifs } from "./media";
 import {
   type Chat,
   canReplyGroup,
   groupReplyKey,
+  groupMediaKey,
   matchesFilter,
   groupEnabled,
   groupCandidate,
@@ -153,6 +156,7 @@ export class Storage {
       group_mode: groupEnabled(env)
         ? (env.QQ_GROUP_MODE ?? "owner_mentions")
         : "off",
+      speech_synthesis: hasSpeech(env),
       group_replies: canReplyGroup(env),
       ready: configured(env),
       subscriptions: subscriptions.length,
@@ -244,7 +248,8 @@ export class Storage {
     const images = new Map<string, string>();
     const gifs: string[] = [];
     const voices = new Map<string, VoiceRef>();
-    const evt = normalize(d, env, images, voices, chat);
+    const files = new Map<string, FileRef>();
+    const evt = normalize(d, env, images, voices, chat, files);
     if (!evt) return ack();
     const now = Date.now();
     this.txn(() => {
@@ -296,12 +301,20 @@ export class Storage {
           if (!this.get(replyKey)) this.put(replyKey, "0", ttl);
         }
         for (const a of evt.data.attachments) {
+          const ref = a.image_id ?? a.audio_id ?? a.file_id;
+          if (ref && chat !== "direct")
+            this.put(groupMediaKey(env, ref), "1", 60 * minute);
           if (
             gifs.length < 4 &&
             a.image_id &&
             (/^image\/gif(?:\s*;|$)/i.test(a.type) || /\.gif$/i.test(a.name))
           )
             gifs.push(a.image_id);
+        }
+        for (const [id, ref] of files) {
+          const k = "file:" + owner + ":" + id;
+          this.put(k, seal(env, k, ref), 60 * minute);
+          this.count("file_received");
         }
         for (const [id, ref] of voices) {
           const k = "voice:" + owner + ":" + id;

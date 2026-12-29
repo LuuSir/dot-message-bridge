@@ -1,6 +1,7 @@
 import { Buffer } from "node:buffer";
 import { object, principal, unseal } from "./common";
 import { mediaBytes, MediaError, mediaFailure } from "./media";
+import { wavFromSilk } from "./speech";
 import type { Storage } from "./storage";
 
 export type VoiceRef = { wav?: string; url?: string; transcript?: string };
@@ -50,7 +51,11 @@ async function load(ref: VoiceRef) {
   for (const url of new Set([ref.wav, ref.url])) {
     if (!url) continue;
     try {
-      const buf = await mediaBytes(url, "qq", 5 * 1024 * 1024);
+      const raw = await mediaBytes(url, "qq", 5 * 1024 * 1024);
+      const buf =
+        raw.toString("latin1", 0, 10) === "\x02#!SILK_V3"
+          ? await wavFromSilk(raw)
+          : raw;
       return {
         type: "audio",
         mimeType: audioMime(buf),

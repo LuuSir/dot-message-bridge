@@ -105,6 +105,9 @@ export function captureGroup(db: Storage, d: Obj, chat: Chat) {
 
 export const canReplyGroup = (env: Env) =>
   groupEnabled(env) && env.QQ_GROUP_REPLIES === "true";
+export function groupMediaKey(env: Env, id: string) {
+  return "group-media:" + keyId(env, groupKey(env), env.QQ_GROUP_MODE, id);
+}
 export function groupReplyKey(env: Env, id: unknown) {
   return "group-reply:" + keyId(env, groupKey(env), env.QQ_GROUP_MODE, id);
 }
