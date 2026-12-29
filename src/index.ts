@@ -1,4 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
+import type { Chat } from "./group";
 import { Storage } from "./storage";
 import { qq } from "./qq";
 import { response, TooLarge, type Env, type Obj } from "./common";
@@ -12,8 +13,10 @@ export class MessageBridge extends DurableObject<Env> {
   }
   async fetch(request: Request) {
     const path = new URL(request.url).pathname;
-    if (path === "/_ingest")
-      return this.store.ingest(await request.json<Obj>());
+    if (path === "/_ingest") {
+      const { d, chat } = await request.json<{ d: Obj; chat: Chat }>();
+      return this.store.ingest(d, chat);
+    }
     if (path === "/_count") {
       this.store.count(await request.text());
       return response({});
@@ -69,10 +72,10 @@ export default {
         return await qq(
           req,
           env,
-          (d) =>
+          (d, chat) =>
             bridge().fetch(env.PUBLIC_ORIGIN + "/_ingest", {
               method: "POST",
-              body: JSON.stringify(d),
+              body: JSON.stringify({ d, chat }),
             }),
           (key) => {
             if (env.SETUP_KEY)

@@ -14,6 +14,10 @@ export interface Env {
   BRIDGE_KEY: string;
   OWNER_PASSWORD?: string;
   QQ_OPENID?: string;
+  QQ_GROUP_MODE?: string;
+  QQ_GROUP_REPLIES?: string;
+  QQ_GROUP_OPENID?: string;
+  QQ_GROUP_MEMBER_OPENID?: string;
   PUBLIC_ORIGIN: string;
   SETUP_KEY?: string;
 }
@@ -115,6 +119,10 @@ export type Message = {
   user_id: string;
   message_id: string;
   message_type: number;
+  chat_type?: "direct" | "group";
+  mentioned?: boolean;
+  sender_is_owner?: boolean;
+  group_id?: string;
   text: string;
   parts: string[];
   attachments: {
@@ -123,6 +131,15 @@ export type Message = {
     size?: number;
     transcript?: string;
     image_id?: string;
+    audio_id?: string;
+    element?: string;
+    availability?:
+      | "placeholder"
+      | "missing_url"
+      | "preview"
+      | "transcript_only"
+      | "unsupported";
+    transcript_source?: "qq";
   }[];
   truncated: boolean;
 };

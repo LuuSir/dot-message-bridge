@@ -116,8 +116,8 @@ function page(nonce: string, send: boolean) {
     `<!DOCTYPE html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>授权 ChatGPT · Message Bridge</title>
  <style>body{font:17px/1.65 system-ui;margin:auto;max-width:27rem;padding:10vh 1.5rem;color:#182d36;background:#f6f7f4}small{color:#066555}h1{font-size:1.6rem}input,button{box-sizing:border-box;width:100%;font:inherit;border:1px solid #acc0bc;border-radius:8px;margin:8px 0;padding:12px}button{background:#0b6052;color:white;cursor:pointer}label{font-weight:600}</style>
  <small>Message Bridge / QQ</small><h1>${send ? "允许 ChatGPT 收发 QQ 消息" : "允许 ChatGPT 读取 QQ 消息"}</h1>
- <p>读取你私聊机器人时发送的文字、图片和转发内容。连接后，在目标 ChatGPT 会话中发起订阅才会推送。</p>
- ${send ? "<p><strong>发送权限</strong> 允许通过测试机器人回复或主动发送文字和图片，仅限已配对的 QQ 账号。</p>" : "<p>仅授予读取权限，不能发消息。</p>"}<p>请确认你刚刚在 ChatGPT 发起了连接。取消可直接关闭此页。</p>
+ <p>读取你私聊机器人时发送的文字、图片、语音和转发内容。若管理员启用了群聊，还会读取指定群的已授权消息。连接后，在目标 ChatGPT 会话中发起订阅才会推送。</p>
+ ${send ? "<p><strong>发送权限</strong> 允许通过测试机器人回复或主动发送文字和图片，仅限已配对的 QQ 账号。若管理员允许群回复，可在已绑定群中公开回复文字。</p>" : "<p>仅授予读取权限，不能发消息。</p>"}<p>请确认你刚刚在 ChatGPT 发起了连接。取消可直接关闭此页。</p>
  <form method="post"><input type="hidden" name="nonce" value="${nonce}"><label>桥接服务登录密码<input required name="password" type="password" autocomplete="current-password" placeholder="OWNER_PASSWORD"></label><button>授权给 ChatGPT</button></form></html>`,
     {
       headers: {

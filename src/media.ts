@@ -6,10 +6,8 @@ import type { Storage } from "./storage";
 
 export class MediaError extends Error {}
 export type Image = { type: "image"; mimeType: string; data: string };
-export async function download(
-  url: string,
-  origin: "qq" | "chatgpt",
-): Promise<Image> {
+export function mediaUrl(url: string, origin: "qq" | "chatgpt") {
+  url = url.trim();
   // Only use URLs from the signed bot event or ChatGPT's file parameter.
   const raw = origin === "qq" && url.startsWith("//") ? "https:" + url : url;
   let target: URL;
@@ -33,7 +31,14 @@ export async function download(
   )
     throw new MediaError("untrusted_media_origin");
   target.protocol = "https:";
-  const res = await fetch(target.href, {
+  return target.href;
+}
+export async function mediaBytes(
+  url: string,
+  origin: "qq" | "chatgpt",
+  limit: number,
+) {
+  const res = await fetch(mediaUrl(url, origin), {
     redirect: "manual",
     signal: AbortSignal.timeout(10000),
   });
@@ -41,8 +46,15 @@ export async function download(
     await res.body?.cancel();
     throw new MediaError("media_http_" + res.status);
   }
-  const buf = await readBody(
-    res,
+  return readBody(res, limit);
+}
+export async function download(
+  url: string,
+  origin: "qq" | "chatgpt",
+): Promise<Image> {
+  const buf = await mediaBytes(
+    url,
+    origin,
     origin === "qq" ? 5 * 1024 * 1024 : 5_000_000,
   );
   const mimeType = buf

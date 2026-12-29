@@ -20,6 +20,7 @@ const signingKey = createPrivateKey({
   type: "pkcs8",
 });
 const events: { body: string; headers: Headers }[] = [];
+const groupOutbox: Record<string, any>[] = [];
 const outbox: Record<string, any>[] = [];
 const png =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
@@ -48,9 +49,38 @@ const config = () =>
           BRIDGE_KEY: "f0".repeat(32),
           PUBLIC_ORIGIN: origin,
           QQ_OPENID: owner,
+          QQ_GROUP_OPENID: "only-test-group",
+          QQ_GROUP_MEMBER_OPENID: "owner-member",
+          QQ_GROUP_MODE: "all",
+          QQ_GROUP_REPLIES: "true",
           OWNER_PASSWORD: pass,
         },
         outboundService: async (req) => {
+          if (req.url === "https://audio.qq.com/test.wav") {
+            const buffer = Buffer.alloc(46);
+            buffer.write("RIFF");
+            buffer.writeUInt32LE(38, 4);
+            buffer.write("WAVEfmt ", 8);
+            buffer.writeUInt32LE(16, 16);
+            buffer.writeUInt16LE(1, 20);
+            buffer.writeUInt16LE(1, 22);
+            buffer.writeUInt32LE(16000, 24);
+            buffer.writeUInt32LE(32000, 28);
+            buffer.writeUInt16LE(2, 32);
+            buffer.writeUInt16LE(16, 34);
+            buffer.write("data", 36);
+            buffer.writeUInt32LE(2, 40);
+            return new Response(buffer) as never;
+          }
+          if (
+            req.url ===
+            "https://api.bot.qq.com/v2/groups/only-test-group/messages"
+          ) {
+            if (req.headers.get("Authorization") !== "QQBot qq-test-token")
+              return new Response(null, { status: 403 }) as never;
+            groupOutbox.push((await req.json()) as any);
+            return Response.json({ id: "group-result" }) as never;
+          }
           if (req.url === gifCdn) {
             gifFetches++;
             return new Response(original, {
@@ -148,7 +178,12 @@ test("workerd + SQLite Durable Object + OAuth + signed subscription and webhook"
     assert.equal(r.status, 200);
     return (await r.json()) as any;
   };
-  const qq = async (id: string, user = owner, kind = "C2C_MESSAGE_CREATE") => {
+  const qq = async (
+    id: string,
+    user = owner,
+    kind = "C2C_MESSAGE_CREATE",
+    extra: Record<string, unknown> = {},
+  ) => {
     const body = JSON.stringify({
       op: 0,
       t: kind,
@@ -171,6 +206,7 @@ test("workerd + SQLite Durable Object + OAuth + signed subscription and webhook"
             : []),
         ],
         timestamp: new Date().toISOString(),
+        ...extra,
       },
     });
     const ts = String(Math.floor(Date.now() / 1000));
@@ -444,7 +480,7 @@ test("workerd + SQLite Durable Object + OAuth + signed subscription and webhook"
     );
     await t.test(
       "write scope requires separate consent, routes replies to owner and deduplicates sends",
-      async () => {
+      async (subtest) => {
         const pkce = random();
         const path =
           "/oauth/authorize?" +
@@ -556,6 +592,121 @@ test("workerd + SQLite Durable Object + OAuth + signed subscription and webhook"
         assert.equal((await send("qq_send_text", active)).duplicate, true);
         assert.equal(outbox.length, 5);
         assert.equal(outbox[4].msg_id, undefined);
+        await subtest.test(
+          "signed group reply scope and voice read via MCP",
+          async () => {
+            const groupSub = {
+              ...sub,
+              arguments: { source: "qq", chat_type: "group" },
+            };
+            const subscribed = await rpc("events/subscribe", groupSub);
+            assert.ok(subscribed.result);
+            const scopes = JSON.parse(
+              (await rpc("tools/call", { name: "bridge_status" })).result
+                .content[0].text,
+            );
+            assert.equal(scopes.group_subscriptions, 2);
+            assert.equal(scopes.all_members_subscriptions, 1);
+            const d = {
+              author: { member_openid: "member2" },
+              group_openid: "only-test-group",
+              attachments: [
+                {
+                  content_type: "voice",
+                  asr_refer_text: "说话",
+                  voice_wav_url: "https://audio.qq.com/test.wav",
+                },
+              ],
+            };
+            const before = events.length;
+            await qq("foreign-group", owner, "GROUP_MESSAGE_CREATE", {
+              ...d,
+              group_openid: "other-group",
+            });
+            await qq("robot", owner, "GROUP_MESSAGE_CREATE", {
+              ...d,
+              author: { ...d.author, bot: true },
+            });
+            await qq("group-1", owner, "GROUP_MESSAGE_CREATE", d);
+            await qq("group-1", owner, "GROUP_AT_MESSAGE_CREATE", d);
+            for (let n = 0; n < 30 && events.length === before; n++)
+              await wait(100);
+            assert.equal(events.length, before + 1);
+            const data = JSON.parse(events[before].body).data;
+            assert.equal(data.chat_type, "group");
+            assert.equal(data.mentioned, false);
+            assert.equal(data.sender_is_owner, false);
+            assert.equal(data.message_id, "group-1");
+            assert.ok(data.text.includes("说话"));
+            const audio_id = data.attachments[0].audio_id;
+            const voice = async (params: Record<string, unknown>) =>
+              (
+                await rpc("tools/call", {
+                  name: "qq_read_voice",
+                  arguments: params,
+                })
+              ).result;
+            const result = await voice({ audio_id });
+            assert.equal(result.content[0].mimeType, "audio/wav");
+            assert.equal(result.content[0].type, "audio");
+            assert.equal(
+              JSON.parse(
+                (await voice({ audio_id, mode: "transcript" })).content[0].text,
+              ).transcript,
+              "说话",
+            );
+            assert.equal(
+              (await voice({ audio_id: "aud_" + random() })).isError,
+              true,
+            );
+            assert.equal((await voice({ audio_id, url: cdn })).isError, true);
+            const reply = {
+              message_id: "group-1",
+              text: "群内答案",
+              request_id: "group-reply-1",
+            };
+            assert.equal(
+              (await send("qq_send_text", { ...reply, mode: "reply" })).status,
+              "error",
+            );
+            for (const bad of [
+              { message_id: "msg1" },
+              { mode: "proactive" },
+              { group_id: "other" },
+              { text: "<@all>" },
+            ])
+              assert.equal(
+                (await send("qq_reply_group", { ...reply, ...bad })).status,
+                "error",
+              );
+            assert.equal((await send("qq_reply_group", reply)).status, "sent");
+            assert.equal((await send("qq_reply_group", reply)).duplicate, true);
+            assert.deepEqual(groupOutbox, [
+              {
+                msg_type: 0,
+                content: "群内答案",
+                msg_id: "group-1",
+                msg_seq: 1,
+              },
+            ]);
+            for (let i = 2; i <= 6; i++)
+              assert.equal(
+                (
+                  await send("qq_reply_group", {
+                    ...reply,
+                    request_id: "group-reply-" + i,
+                  })
+                ).status,
+                i < 6 ? "sent" : "error",
+              );
+            assert.equal(groupOutbox.length, 5);
+            await rpc("events/unsubscribe", {
+              ...groupSub,
+              delivery: { url: sub.delivery.url, mode: "webhook" },
+            });
+            events.splice(before);
+          },
+        );
         access = original;
       },
     );

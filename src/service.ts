@@ -3,11 +3,13 @@ import type { Storage } from "./storage";
 import { oauth, authorized, challenge } from "./oauth";
 import { subscribe, catalog, deliver, RpcError } from "./events";
 import { CallbackError } from "./webhook";
-import { sends, sendTool } from "./send";
+import { canReplyGroup } from "./group";
+import { sends, groupSend, sendTool } from "./send";
 import { maySend } from "./oauth";
+import { voiceTool, voiceDescriptor } from "./voice";
 import { imageTool, readDescriptor } from "./media";
 
-const serverInfo = { name: "message-bridge", version: "1.2.0" };
+const serverInfo = { name: "message-bridge", version: "1.3.0" };
 const capabilities = { tools: {}, events: {} };
 const status = {
   name: "bridge_status",
@@ -38,10 +40,23 @@ async function rpc(db: Storage, method: string, p: Obj, grant: string) {
     case "ping":
       return {};
     case "tools/list":
-      return { tools: [status, readDescriptor, ...sends] };
+      return {
+        tools: [
+          status,
+          readDescriptor,
+          voiceDescriptor,
+          ...sends,
+          ...(canReplyGroup(db.env) ? [groupSend] : []),
+        ],
+      };
     case "tools/call":
-      if (p.name === "qq_send_text" || p.name === "qq_send_image")
+      if (
+        p.name === "qq_reply_group" ||
+        p.name === "qq_send_text" ||
+        p.name === "qq_send_image"
+      )
         return sendTool(db, grant, p.name, p.arguments);
+      if (p.name === "qq_read_voice") return voiceTool(db, p.arguments);
       if (p.name === "qq_read_image") return imageTool(db, p.arguments);
       if (
         p.name !== "bridge_status" ||
@@ -56,6 +71,7 @@ async function rpc(db: Storage, method: string, p: Obj, grant: string) {
             text: JSON.stringify({
               ...db.status(),
               can_send: maySend(db, grant),
+              can_reply_group: canReplyGroup(db.env) && maySend(db, grant),
             }),
           },
         ],

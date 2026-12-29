@@ -13,8 +13,20 @@ import {
   configured,
   type Env,
   type Obj,
+  object,
 } from "./common";
+import type { VoiceRef } from "./voice";
 import { preserveGifs } from "./media";
+import {
+  type Chat,
+  canReplyGroup,
+  groupReplyKey,
+  matchesFilter,
+  groupEnabled,
+  groupCandidate,
+  captureGroup,
+  startGroup,
+} from "./group";
 import { ack, normalize } from "./qq";
 export class Storage {
   constructor(
@@ -116,16 +128,43 @@ export class Storage {
       "UPDATE messages SET body=NULL WHERE body IS NOT NULL AND NOT EXISTS (SELECT 1 FROM deliveries WHERE deliveries.event=messages.id AND status='pending')",
     );
   }
+  activeSubscriptions() {
+    const env = this.env;
+    return this.exec<{ id: string; config: string }>(
+      "SELECT id,config FROM subs WHERE expiry>? AND owner=? AND EXISTS (SELECT 1 FROM ephemeral WHERE k='grant:'||grant_id AND until_ms>?)",
+      Date.now(),
+      principal(env),
+      Date.now(),
+    )
+      .toArray()
+      .map((row) => {
+        const { args } = unseal<{
+          args: { source?: string; user_id?: string; chat_type?: string };
+        }>(env, row.id, row.config);
+        return { id: row.id, args };
+      });
+  }
   status() {
     const env = this.env;
+    const subscriptions = this.activeSubscriptions();
     return {
       paired: !!env.QQ_OPENID,
+      group_paired: groupEnabled(env),
+      group_mode: groupEnabled(env)
+        ? (env.QQ_GROUP_MODE ?? "owner_mentions")
+        : "off",
+      group_replies: canReplyGroup(env),
       ready: configured(env),
-      subscriptions: this.exec(
-        "SELECT count(*) n FROM subs WHERE expiry>? AND owner=?",
-        Date.now(),
-        principal(env),
-      ).one().n,
+      subscriptions: subscriptions.length,
+      group_subscriptions: groupEnabled(env)
+        ? subscriptions.filter(({ args }) => args.chat_type !== "direct").length
+        : 0,
+      all_members_subscriptions:
+        groupEnabled(env) && env.QQ_GROUP_MODE === "all"
+          ? subscriptions.filter(
+              ({ args }) => args.chat_type !== "direct" && !args.user_id,
+            ).length
+          : 0,
       deliveries: this.exec(
         "SELECT status,code,count(*) n FROM deliveries GROUP BY status,code",
       ).toArray(),
@@ -142,6 +181,14 @@ export class Storage {
       )
     )
       return response({}, 404);
+    if (new URL(req.url).searchParams.get("pair") === "group") {
+      if (req.method === "GET")
+        return response({ candidate: groupCandidate(this) });
+      if (req.method !== "POST") return response({}, 405);
+      const result = startGroup(this);
+      await this.schedule();
+      return result;
+    }
     if (req.method === "GET")
       return response({
         ...this.status(),
@@ -156,8 +203,16 @@ export class Storage {
     await this.wake(Date.now() + 15 * minute);
     return response({ token });
   }
-  async ingest(d: Obj) {
+  async ingest(d: Obj, chat: Chat = "direct") {
     const env = this.env;
+    if (chat !== "direct") {
+      if (captureGroup(this, d, chat)) {
+        await this.schedule();
+        return ack();
+      }
+      if (!groupEnabled(env)) return ack();
+      this.del("group:match");
+    }
     if (!env.QQ_OPENID) {
       const code = this.get("pair");
       if (
@@ -183,12 +238,13 @@ export class Storage {
     this.del("paired");
     if (
       typeof d.content === "string" &&
-      /^bind-[\w-]{24}$/.test(d.content.trim())
+      /^(?:bind|join)-[\w-]{24}$/.test(d.content.trim())
     )
       return ack();
     const images = new Map<string, string>();
     const gifs: string[] = [];
-    const evt = normalize(d, env, images);
+    const voices = new Map<string, VoiceRef>();
+    const evt = normalize(d, env, images, voices, chat);
     if (!evt) return ack();
     const now = Date.now();
     this.txn(() => {
@@ -200,22 +256,9 @@ export class Storage {
         return;
       }
       const matches = configured(env)
-        ? this.exec<{ id: string; config: string }>(
-            "SELECT id,config FROM subs WHERE expiry>? AND owner=? AND EXISTS (SELECT 1 FROM ephemeral WHERE k='grant:'||grant_id AND until_ms>?)",
-            now,
-            principal(env),
-            now,
+        ? this.activeSubscriptions().filter(({ args }) =>
+            matchesFilter(evt.data, args, env),
           )
-            .toArray()
-            .filter((row) => {
-              const { args } = unseal<{
-                args: { source?: string; user_id?: string };
-              }>(env, row.id, row.config);
-              return (
-                (!args.source || args.source === evt.data.source) &&
-                (!args.user_id || args.user_id === evt.data.user_id)
-              );
-            })
         : [];
       this.exec(
         "INSERT INTO messages VALUES(?,?,?)",
@@ -225,13 +268,31 @@ export class Storage {
       );
       this.count(matches.length ? "accepted" : "no_subscription");
       if (matches.length) {
+        inspectMedia(this, d);
+        if (chat !== "direct")
+          this.count(chat === "mention" ? "group_mention" : "group_message");
+        if (
+          evt.data.message_type === 102 &&
+          evt.data.attachments.some((a) => a.image_id)
+        )
+          this.count("record_with_image");
+        if (evt.data.attachments.some((a) => a.element && a.image_id))
+          this.count("nested_image");
+        if (evt.data.attachments.some((a) => a.availability === "placeholder"))
+          this.count("image_placeholder");
+        if (evt.data.attachments.some((a) => a.availability === "missing_url"))
+          this.count("missing_url");
+
         const owner = principal(env);
         const ttl = Math.min(
           60 * minute,
           Date.parse(evt.timestamp) + 60 * minute - now,
         );
         if (ttl > 0) {
-          const replyKey = "reply:" + keyId(env, owner, evt.data.message_id);
+          const replyKey =
+            chat !== "direct"
+              ? groupReplyKey(env, evt.data.message_id)
+              : "reply:" + keyId(env, owner, evt.data.message_id);
           if (!this.get(replyKey)) this.put(replyKey, "0", ttl);
         }
         for (const a of evt.data.attachments) {
@@ -241,6 +302,11 @@ export class Storage {
             (/^image\/gif(?:\s*;|$)/i.test(a.type) || /\.gif$/i.test(a.name))
           )
             gifs.push(a.image_id);
+        }
+        for (const [id, ref] of voices) {
+          const k = "voice:" + owner + ":" + id;
+          this.put(k, seal(env, k, ref), 60 * minute);
+          this.count("voice_received");
         }
         for (const [id, url] of images) {
           const k = "image:" + owner + ":" + id;
@@ -259,5 +325,20 @@ export class Storage {
     await this.schedule();
     if (gifs.length) this.state.waitUntil(preserveGifs(this, gifs));
     return ack();
+  }
+}
+
+// Aggregate diagnostics only. No message samples or download URLs.
+function inspectMedia(db: Storage, d: Obj) {
+  if (d.message_type === 102) {
+    db.count("forward_record");
+    if (!d.msg_elements && !d.attachments) db.count("plain_envelope");
+  }
+  if (Array.isArray(d.msg_elements)) db.count("nested");
+  if (Array.isArray(d.attachments)) {
+    if (d.attachments.some((a) => object(a) && a.voice_wav_url))
+      db.count("voice_wav");
+    if (d.attachments.some((a) => object(a) && a.asr_refer_text))
+      db.count("voice_asr");
   }
 }
