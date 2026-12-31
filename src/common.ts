@@ -9,6 +9,8 @@ import {
 } from "node:crypto";
 export interface Env {
   BRIDGE: DurableObjectNamespace;
+  ONEBOT_INGRESS?: string;
+  ONEBOT_POLL?: string;
   app_id: string;
   app_secret: string;
   BRIDGE_KEY: string;
@@ -121,6 +123,7 @@ export async function readBody(req: Request | Response, limit: number) {
 }
 export type Message = {
   source: "qq";
+  channel?: "onebot";
   user_id: string;
   message_id: string;
   message_type: number;

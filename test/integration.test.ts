@@ -62,6 +62,8 @@ const config = () =>
           QQ_GROUP_MODE: "all",
           QQ_GROUP_REPLIES: "true",
           OWNER_PASSWORD: pass,
+          ONEBOT_INGRESS: "a".repeat(48),
+          ONEBOT_POLL: "b".repeat(48),
         },
         outboundService: async (req) => {
           if (req.url === "https://audio.qq.com/only.silk") {
@@ -915,6 +917,121 @@ test("workerd + SQLite Durable Object + OAuth + signed subscription and webhook"
               ...groupSub,
               delivery: { url: sub.delivery.url, mode: "webhook" },
             });
+            events.splice(before);
+          },
+        );
+        await subtest.test(
+          "OneBot HMAC relay stays separate from official QQ",
+          async () => {
+            const before = events.length,
+              official = outbox.length;
+            const hook = "/hooks/napcat",
+              poll = "/onebot/poll",
+              ack = "/onebot/ack";
+            const relay = async (
+              path: string,
+              body: unknown = {},
+              token = path === hook ? "a" : "b",
+            ) =>
+              req(path, JSON.stringify(body), {
+                "Content-Type": "application/json",
+                Authorization: "Bearer " + token.repeat(48),
+                "X-Dot2QQ-Channel": "napcat-onebot-experimental",
+              });
+            const msg = {
+              kind: "owner",
+              peer: "1".repeat(64),
+              sender: "2".repeat(64),
+              id: "3".repeat(64),
+              time: Math.floor(Date.now() / 1000),
+              text: "synthetic",
+            };
+            assert.equal((await relay(hook, msg, "b")).status, 403);
+            assert.equal((await relay(poll, {}, "a")).status, 403);
+            assert.equal((await relay(hook, { ...msg, time: 0 })).status, 422);
+            assert.deepEqual(await (await relay(hook, msg)).json(), {
+              accepted: true,
+            });
+            assert.deepEqual(await (await relay(hook, msg)).json(), {
+              accepted: false,
+            });
+            for (let n = 0; n < 35 && events.length === before; n++)
+              await wait(100);
+            const data = JSON.parse(events[before].body).data;
+            assert.equal(data.channel, "onebot");
+            assert.equal(data.message_id, "ob_" + msg.id);
+            const reply = {
+              mode: "reply",
+              message_id: data.message_id,
+              request_id: "onebot-text-test",
+              text: "ok",
+            };
+            assert.equal((await send("qq_send_text", reply)).status, "queued");
+            assert.equal(
+              (
+                await send("qq_send_text", {
+                  ...reply,
+                  request_id: "onebot-duplicate",
+                })
+              ).status,
+              "error",
+            );
+            const job = ((await (await relay(poll)).json()) as any).job;
+            assert.equal(job.route, msg.id);
+            assert.deepEqual(await (await relay(poll)).json(), { job: null });
+            assert.equal(
+              (await relay(ack, { id: job.id, status: "sent" })).status,
+              200,
+            );
+            assert.equal((await send("qq_send_text", reply)).status, "sent");
+            assert.equal(
+              (await relay(ack, { id: job.id, status: "sent" })).status,
+              409,
+            );
+            assert.deepEqual(
+              await (
+                await relay(hook, {
+                  ...msg,
+                  id: "4".repeat(64),
+                  kind: "friend",
+                })
+              ).json(),
+              { accepted: false },
+            );
+            const all = { ...sub, arguments: { source: "qq" } };
+            await rpc("events/subscribe", all);
+            for (const kind of ["friend", "group"]) {
+              const id = (kind === "group" ? "5" : "6").repeat(64);
+              const idx = events.length;
+              assert.deepEqual(
+                await (await relay(hook, { ...msg, id, kind })).json(),
+                { accepted: true },
+              );
+              for (let n = 0; n < 35 && events.length === idx; n++)
+                await wait(100);
+              const evt = JSON.parse(events[idx].body).data;
+              assert.equal(evt.sender_is_owner, false);
+              assert.equal(
+                evt.chat_type,
+                kind === "group" ? "group" : "direct",
+              );
+              assert.notEqual(evt.user_id, owner);
+              assert.equal(
+                (
+                  await send("qq_send_text", {
+                    ...reply,
+                    request_id: "onebot-stop-" + kind,
+                    message_id: evt.message_id,
+                  })
+                ).status,
+                "error",
+              );
+            }
+            await rpc("events/unsubscribe", {
+              ...all,
+              delivery: { url: sub.delivery.url, mode: "webhook" },
+            });
+            assert.equal(outbox.length, official);
             events.splice(before);
           },
         );

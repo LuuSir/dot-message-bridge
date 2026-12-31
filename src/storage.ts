@@ -13,6 +13,7 @@ import {
   response,
   configured,
   type Env,
+  type BridgeEvent,
   type Obj,
   object,
 } from "./common";
@@ -250,15 +251,28 @@ export class Storage {
     const voices = new Map<string, VoiceRef>();
     const files = new Map<string, FileRef>();
     const evt = normalize(d, env, images, voices, chat, files);
-    if (!evt) return ack();
+    if (!evt || evt.data.message_id.startsWith("ob_")) return ack();
+    await this.enqueue(evt, d, chat, images, voices, files, gifs);
+    return ack();
+  }
+  async enqueue(
+    evt: BridgeEvent,
+    d: Obj = {},
+    chat: Chat = "direct",
+    images = new Map<string, string>(),
+    voices = new Map<string, VoiceRef>(),
+    files = new Map<string, FileRef>(),
+    gifs: string[] = [],
+  ) {
+    const env = this.env;
     const now = Date.now();
-    this.txn(() => {
+    const accepted = this.txn(() => {
       if (
         this.exec("SELECT 1 FROM messages WHERE id=?", evt.eventId).toArray()
           .length
       ) {
         this.count("duplicates");
-        return;
+        return false;
       }
       const matches = configured(env)
         ? this.activeSubscriptions().filter(({ args }) =>
@@ -293,7 +307,19 @@ export class Storage {
           60 * minute,
           Date.parse(evt.timestamp) + 60 * minute - now,
         );
-        if (ttl > 0) {
+        if (evt.data.channel === "onebot") {
+          this.count("onebot_received");
+          if (
+            ttl > 0 &&
+            evt.data.sender_is_owner === true &&
+            evt.data.chat_type === "direct"
+          )
+            this.put(
+              "ob:reply:" + keyId(env, owner, evt.data.message_id),
+              "0",
+              ttl,
+            );
+        } else if (ttl > 0) {
           const replyKey =
             chat !== "direct"
               ? groupReplyKey(env, evt.data.message_id)
@@ -334,10 +360,11 @@ export class Storage {
           sub.id,
           now,
         );
+      return matches.length > 0;
     });
     await this.schedule();
     if (gifs.length) this.state.waitUntil(preserveGifs(this, gifs));
-    return ack();
+    return accepted;
   }
 }
 

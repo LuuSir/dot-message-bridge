@@ -1,5 +1,7 @@
 # Dot Message Bridge
 
+可选的 [OneBot 11 通道](onebot/README.md) 复用现有 OAuth 和 Dot 订阅。主人私聊支持文字回复，新增好友和群聊需逐个审批后才转发。默认关闭，不改动官方机器人的群绑定。
+
 通过 QQ 官方机器人把私聊或指定群内的文字、图片、动图、语音、文档、ZIP 和合并转发内容送到指定的 ChatGPT Dot 会话。Dot 可以沿用会话里的上下文处理消息，再通过原机器人把文字、图片或语音发回已配对的 QQ，或公开回复原群。项目使用 Cloudflare Workers、SQLite Durable Objects 和 MCP Events，无需常驻服务器或单独的模型 API Key。
 
 ```text

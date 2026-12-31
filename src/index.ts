@@ -4,6 +4,7 @@ import { Storage } from "./storage";
 import { qq } from "./qq";
 import { response, TooLarge, type Env, type Obj } from "./common";
 import { endpoint, drain } from "./service";
+import { onebot, relayAuth, relayPaths } from "./onebot";
 
 export class MessageBridge extends DurableObject<Env> {
   store: Storage;
@@ -13,6 +14,7 @@ export class MessageBridge extends DurableObject<Env> {
   }
   async fetch(request: Request) {
     const path = new URL(request.url).pathname;
+    if (relayPaths.has(path)) return onebot(this.store, request, path);
     if (path === "/_ingest") {
       const { d, chat } = await request.json<{ d: Obj; chat: Chat }>();
       return this.store.ingest(d, chat);
@@ -67,6 +69,10 @@ export default {
         url.origin !== env.PUBLIC_ORIGIN
       )
         return response({ error: "unavailable" }, 503);
+      if (relayPaths.has(p)) {
+        if (!relayAuth(env, req, p)) return response({}, 403);
+        return await bridge().fetch(req);
+      }
       if (p === "/qq/webhook") {
         if (req.method !== "POST") return response({}, 405, { Allow: "POST" });
         return await qq(

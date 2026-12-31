@@ -46,6 +46,7 @@ export const catalog = {
     properties: {
       source: { type: "string", enum: ["qq"] },
       user_id: str,
+      channel: { type: "string", enum: ["onebot"] },
       message_id: str,
       message_type: { type: "integer" },
       chat_type: { type: "string", enum: ["direct", "group"] },

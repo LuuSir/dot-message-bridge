@@ -112,6 +112,15 @@ export function groupReplyKey(env: Env, id: unknown) {
   return "group-reply:" + keyId(env, groupKey(env), env.QQ_GROUP_MODE, id);
 }
 export function eligible(env: Env, msg: Message) {
+  if (msg.channel === "onebot")
+    return (
+      !!env.ONEBOT_INGRESS &&
+      !!env.ONEBOT_POLL &&
+      msg.message_id.startsWith("ob_") &&
+      (msg.sender_is_owner === true
+        ? msg.chat_type === "direct" && msg.user_id === env.QQ_OPENID
+        : msg.sender_is_owner === false && msg.user_id.startsWith("ob_member_"))
+    );
   if (msg.chat_type !== "group") return msg.user_id === env.QQ_OPENID;
   return (
     groupEnabled(env) &&
@@ -132,6 +141,7 @@ export function matchesFilter(
   )
     return false;
   if (!args.user_id) return true;
+  if (msg.channel === "onebot" && msg.sender_is_owner !== true) return false;
   return (
     args.user_id === env.QQ_OPENID &&
     (msg.chat_type === "group"
