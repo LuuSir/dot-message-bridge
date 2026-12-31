@@ -1,7 +1,7 @@
 import { relayAuth } from "../src/onebot";
 import { readBody, response, type Env } from "../src/common";
 
-type Secrets = Pick<Env, "ONEBOT_INGRESS" | "ONEBOT_POLL"> & {
+type Secrets = Pick<Env, "ONEBOT_INGRESS"> & {
   BRIDGE_ORIGIN: string;
 };
 

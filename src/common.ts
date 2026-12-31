@@ -10,7 +10,7 @@ import {
 export interface Env {
   BRIDGE: DurableObjectNamespace;
   ONEBOT_INGRESS?: string;
-  ONEBOT_POLL?: string;
+  QQ_ACCESS_MODE?: string;
   app_id: string;
   app_secret: string;
   BRIDGE_KEY: string;

@@ -1,8 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import type { Chat } from "./group";
 import { Storage } from "./storage";
-import { ack, qq } from "./qq";
-import { relation } from "./channels";
+import { qq } from "./qq";
 import { response, TooLarge, type Env, type Obj } from "./common";
 import { endpoint, drain } from "./service";
 import { onebot, relayAuth, relayPaths } from "./onebot";
@@ -16,11 +15,6 @@ export class MessageBridge extends DurableObject<Env> {
   async fetch(request: Request) {
     const path = new URL(request.url).pathname;
     if (relayPaths.has(path)) return onebot(this.store, request, path);
-    if (path === "/_relation") {
-      const { kind, d } = await request.json<{ kind: string; d: Obj }>();
-      relation(this.store, kind, d);
-      return ack();
-    }
     if (path === "/_ingest") {
       const { d, chat } = await request.json<{ d: Obj; chat: Chat }>();
       return this.store.ingest(d, chat);
@@ -98,11 +92,6 @@ export default {
                 }),
               );
           },
-          (kind, d) =>
-            bridge().fetch(env.PUBLIC_ORIGIN + "/_relation", {
-              method: "POST",
-              body: JSON.stringify({ kind, d }),
-            }),
         );
       }
       if (p === "/_status" && !env.SETUP_KEY) return response({}, 404);

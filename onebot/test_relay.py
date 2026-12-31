@@ -36,7 +36,7 @@ class TestRelay(TestCase):
         with (
             TemporaryDirectory() as tmp,
             mock.patch.object(relay, "STATE", Path(tmp) / "test.db"),
-            mock.patch.object(relay, "send", return_value="sent") as send,
+            mock.patch.object(relay, "api") as api,
             mock.patch.object(
                 relay, "remote", return_value={"accepted": True}
             ) as remote,
@@ -84,169 +84,91 @@ class TestRelay(TestCase):
             finally:
                 server.shutdown()
                 thread.join()
-            send.assert_called_once_with(server.cfg, relay.ACK)
-            remote.assert_called_once()
+            api.assert_not_called()
+            self.assertEqual(remote.call_count, 2)
             self.assertEqual(
-                set(remote.call_args.args[2]),
+                {call.args[1]["kind"] for call in remote.call_args_list},
+                {"owner", "friend"},
+            )
+            self.assertEqual(
+                set(remote.call_args.args[1]),
                 {"text", "id", "time", "kind", "peer", "sender"},
             )
             self.assertNotIn(b"synthetic-only", relay.STATE.read_bytes())
 
-    def test_owner_only(self):
-        with (
-            mock.patch.object(relay, "ready", return_value=True),
-            mock.patch.object(relay, "api") as api,
-        ):
-            api.return_value = {
-                "retcode": 0,
-                "status": "ok",
-                "data": {"message_id": 99},
-            }
-            self.assertEqual(relay.send(self.cfg, "sample"), "sent")
-            self.assertEqual(api.call_args.args[2]["user_id"], self.cfg["owner"])
-            api.side_effect = TimeoutError
-            self.assertEqual(relay.send(self.cfg, "sample"), "unknown")
-            self.assertEqual(api.call_count, 2)
+    def test_receive_only(self):
+        with mock.patch.object(relay, "post") as post:
+            for action in (
+                "/send_private_msg",
+                "/send_group_msg",
+                "/set_friend_add_request",
+                "/set_group_add_request",
+            ):
+                with self.assertRaises(ValueError):
+                    relay.api(self.cfg, action)
+            post.assert_not_called()
+        self.assertFalse(hasattr(relay, "poll"))
+        self.assertFalse(hasattr(relay, "send"))
 
-    def test_approval_gate(self):
+    def test_no_approval_or_actions(self):
         with (
-            mock.patch.object(relay, "STATE", ":memory:"),
-            mock.patch.object(relay, "ready", return_value=True),
-            mock.patch.object(relay, "send", return_value="sent"),
-            mock.patch.object(
-                relay, "remote", return_value={"accepted": True}
-            ) as remote,
-            mock.patch.object(
-                relay, "api", return_value={"status": "ok", "retcode": 0}
-            ) as api,
+            TemporaryDirectory() as tmp,
+            mock.patch.object(relay, "STATE", Path(tmp) / "db"),
+            mock.patch.object(relay, "remote") as remote,
+            mock.patch.object(relay, "api") as api,
         ):
             db = relay.connect()
             cfg = dict(self.cfg, host="test.invalid")
-            req = dict(
-                self.body,
-                post_type="request",
-                request_type="group",
-                sub_type="invite",
-                group_id=20001,
-                flag="example",
-            )
-            group = dict(self.body, user_id=60001, group_id=20001, message_type="group")
-
-            def owner(text, seq=111):
-                return dict(
-                    self.body,
-                    message_id=seq,
-                    message=[{"type": "text", "data": {"text": text}}],
-                )
-
-            def publish(x):
-                relay.process(db, cfg, x)
-
-            publish(group)
-            publish(dict(req, user_id=10003))
-            self.assertEqual(
-                db.execute("SELECT count(*) FROM pending").fetchone()[0], 0
-            )
-            publish(req)
-            publish(req)
-            code = db.execute("SELECT code FROM pending").fetchone()[0]
-            publish(dict(owner("同意 " + code), user_id=10003))
-            api.assert_not_called()
+            for data in [
+                dict(post_type="request", request_type="friend", flag="sample"),
+                dict(post_type="request", request_type="group", sub_type="invite"),
+                dict(post_type="notice", notice_type="group_increase"),
+                dict(post_type="message_sent"),
+                dict(user_id=cfg["bot"]),
+                dict(sub_type="group"),
+                dict(message_type="group", group_id=-1),
+            ]:
+                relay.process(db, cfg, dict(self.body, **data))
             remote.assert_not_called()
-            publish(owner("同意 " + code))
-            publish(owner("同意 " + code))
-            api.assert_called_once_with(
-                cfg,
-                "/set_group_add_request",
-                {"flag": "example", "approve": True, "sub_type": "invite"},
-            )
-            publish(dict(group, time=int(time.time())))
-            self.assertEqual(remote.call_args.args[2]["kind"], "group")
-            publish(owner("关闭订阅 群 20001", 112))
-            publish(dict(group, message_id=123))
-            self.assertEqual(remote.call_count, 1)
-            publish(dict(req, request_type="friend", user_id=10003, flag="foo"))
-            code = db.execute("SELECT code FROM pending").fetchone()[0]
-            publish(owner("拒绝 " + code, 113))
-            api.assert_called_with(
-                cfg, "/set_friend_add_request", {"flag": "foo", "approve": False}
-            )
-            publish(dict(self.body, user_id=10003))
-            self.assertEqual(remote.call_count, 1)
-            publish(
-                dict(
-                    self.body,
-                    post_type="notice",
-                    notice_type="friend_add",
-                    user_id=10004,
-                )
-            )
-            publish(dict(self.body, user_id=10004))
-            self.assertEqual(remote.call_count, 1)
-            code = db.execute("SELECT code FROM pending").fetchone()[0]
-            publish(owner("待审批", 114))
-            publish(owner("同意 " + code, 115))
-            self.assertEqual(api.call_count, 2)
-            publish(dict(self.body, user_id=10004, time=int(time.time())))
-            self.assertEqual(remote.call_count, 2)
-            publish(owner("订阅列表", 116))
-            publish(owner("关闭订阅 好友 10004", 117))
-            publish(dict(self.body, user_id=10004, message_id=892))
-            self.assertEqual(remote.call_count, 2)
-            notice = dict(
-                req,
-                post_type="notice",
-                notice_type="group_increase",
-                user_id=10001,
-                operator_id=10002,
-            )
-            publish(notice)
-            code = db.execute("SELECT code FROM pending").fetchone()[0]
-            publish(owner("同意 " + code, 118))
-            publish(dict(group, time=int(time.time()), message_id=789))
-            publish(dict(notice, notice_type="group_decrease"))
-            publish(dict(group, time=int(time.time()), message_id=790))
-            self.assertEqual(remote.call_count, 3)
-            self.assertEqual(api.call_count, 2)
-            db.close()
-
-    def test_timeout_and_api_error_keep_channel_closed(self):
-        with (
-            mock.patch.object(relay, "STATE", ":memory:"),
-            mock.patch.object(relay, "send", return_value="sent"),
-            mock.patch.object(
-                relay, "api", return_value={"status": "failed", "retcode": 100}
-            ) as api,
-            mock.patch.object(relay, "ready", return_value=True),
-        ):
-            db = relay.connect()
-            for index in range(2):
-                req = dict(
-                    self.body,
-                    post_type="request",
-                    request_type="friend",
-                    user_id=10009,
-                    flag=5555 + index,
-                )
-                relay.process(db, self.cfg, req)
-                code = db.execute("SELECT code FROM pending").fetchone()[0]
-                if index == 0:
-                    with db:
-                        db.execute("UPDATE pending SET until=1")
+            for group in [21001, 21002, 21001]:
                 relay.process(
                     db,
-                    self.cfg,
+                    cfg,
                     dict(
-                        self.body,
-                        message_id=index,
-                        message=[{"type": "text", "data": {"text": "同意 " + code}}],
+                        self.body, group_id=group, message_type="group", user_id=10007
                     ),
                 )
-                self.assertEqual(
-                    db.execute("SELECT count(*) FROM channels").fetchone()[0], 0
-                )
-            self.assertEqual(api.call_count, 1)
+            self.assertEqual(remote.call_count, 2)
+            first, second = [c.args[1] for c in remote.call_args_list]
+            self.assertNotEqual(first["peer"], second["peer"])
+            self.assertEqual(first["kind"], "group")
+            self.assertNotIn("user_id", first)
+            self.assertEqual(first["text"], "synthetic-only")
+            remote.return_value = {"accepted": False, "filtered": True}
+            relay.process(
+                db,
+                cfg,
+                dict(
+                    self.body,
+                    message_id=42,
+                    message=[{"type": "text", "data": {"text": "/status"}}],
+                ),
+            )
+            self.assertEqual(
+                db.execute("SELECT n FROM stats WHERE k='worker_filtered'").fetchone(),
+                (1,),
+            )
+            api.assert_not_called()
             db.close()
+
+    def test_worker_only(self):
+        cfg = dict(self.cfg, host="test.invalid", ingress="mock-ingress")
+        with mock.patch.object(relay, "post") as post:
+            relay.remote(cfg, {"example": True})
+            self.assertEqual(
+                post.call_args.args[1:],
+                ("/hooks/napcat", {"example": True}, cfg["ingress"]),
+            )
 
 
 if __name__ == "__main__":

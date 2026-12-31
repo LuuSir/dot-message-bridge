@@ -10,9 +10,8 @@ import { fileDescriptor, fileTool } from "./files";
 import { voiceTool, voiceDescriptor } from "./voice";
 import { imageTool, readDescriptor } from "./media";
 import { current, updateTool, historyTool, presenceTool } from "./presence";
-import { baseAllowed } from "./channels";
 
-const serverInfo = { name: "message-bridge", version: "1.5.0" };
+const serverInfo = { name: "message-bridge", version: "1.6.0" };
 const capabilities = { tools: {}, events: {} };
 const status = {
   name: "bridge_status",
@@ -81,8 +80,7 @@ async function rpc(db: Storage, method: string, p: Obj, grant: string) {
               ...db.status(),
               longlong: current(db),
               can_send: maySend(db, grant),
-              can_reply_group:
-                canReplyGroup(db.env) && baseAllowed(db) && maySend(db, grant),
+              can_reply_group: canReplyGroup(db.env) && maySend(db, grant),
             }),
           },
         ],

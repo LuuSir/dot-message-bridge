@@ -51,7 +51,8 @@ export function allowedGroup(env: Env, d: Obj, chat: Chat) {
     d.author.bot !== true &&
     validId(d.author.member_openid) &&
     chat !== "direct" &&
-    (env.QQ_GROUP_MODE === "all" ||
+    (platformAccess(env) ||
+      env.QQ_GROUP_MODE === "all" ||
       (chat === "mention" &&
         (env.QQ_GROUP_MODE === "mentions" ||
           d.author.member_openid === env.QQ_GROUP_MEMBER_OPENID)))
@@ -103,8 +104,10 @@ export function captureGroup(db: Storage, d: Obj, chat: Chat) {
   return true;
 }
 
+export const platformAccess = (env: Env) =>
+  configured(env) && env.QQ_ACCESS_MODE === "platform";
 export const canReplyGroup = (env: Env) =>
-  groupEnabled(env) && env.QQ_GROUP_REPLIES === "true";
+  (platformAccess(env) || groupEnabled(env)) && env.QQ_GROUP_REPLIES === "true";
 export function groupMediaKey(env: Env, id: string) {
   return "group-media:" + keyId(env, groupKey(env), env.QQ_GROUP_MODE, id);
 }
@@ -115,17 +118,26 @@ export function eligible(env: Env, msg: Message) {
   if (msg.channel === "onebot")
     return (
       !!env.ONEBOT_INGRESS &&
-      !!env.ONEBOT_POLL &&
       msg.message_id.startsWith("ob_") &&
       (msg.sender_is_owner === true
         ? msg.chat_type === "direct" && msg.user_id === env.QQ_OPENID
         : msg.sender_is_owner === false && msg.user_id.startsWith("ob_member_"))
     );
+  if (msg.channel === "official")
+    return (
+      platformAccess(env) &&
+      msg.sender_is_owner === false &&
+      msg.message_id.startsWith("of_") &&
+      (msg.chat_type === "group"
+        ? !!msg.group_id?.startsWith("ofg_")
+        : msg.user_id.startsWith("ofu_"))
+    );
   if (msg.chat_type !== "group") return msg.user_id === env.QQ_OPENID;
   return (
     groupEnabled(env) &&
     msg.group_id === "grp_" + groupKey(env) &&
-    (env.QQ_GROUP_MODE === "all" ||
+    (platformAccess(env) ||
+      env.QQ_GROUP_MODE === "all" ||
       (msg.mentioned === true &&
         (env.QQ_GROUP_MODE === "mentions" || msg.sender_is_owner === true)))
   );

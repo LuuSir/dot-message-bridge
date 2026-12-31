@@ -23,6 +23,7 @@ import { preserveGifs } from "./media";
 import {
   type Chat,
   canReplyGroup,
+  platformAccess,
   groupReplyKey,
   groupMediaKey,
   matchesFilter,
@@ -33,7 +34,7 @@ import {
 } from "./group";
 import { ack, normalize } from "./qq";
 import { official } from "./official";
-import { baseAllowed, baseKey } from "./channels";
+import { peerMedia, rememberRoute } from "./channels";
 export class Storage {
   constructor(
     public state: DurableObjectState,
@@ -49,7 +50,6 @@ export class Storage {
  CREATE INDEX IF NOT EXISTS ttl ON ephemeral(until_ms);
  CREATE TABLE IF NOT EXISTS presence(seq INTEGER PRIMARY KEY AUTOINCREMENT,owner TEXT NOT NULL,state TEXT NOT NULL,note TEXT NOT NULL,changed INTEGER NOT NULL,updated INTEGER NOT NULL);
  CREATE INDEX IF NOT EXISTS presence_owner ON presence(owner,seq);
- CREATE TABLE IF NOT EXISTS official_channels(owner TEXT NOT NULL,peer TEXT NOT NULL,kind TEXT NOT NULL,ref TEXT NOT NULL,state TEXT NOT NULL,stamp INTEGER NOT NULL,changed INTEGER NOT NULL,PRIMARY KEY(owner,peer),UNIQUE(owner,ref));
  CREATE TABLE IF NOT EXISTS metrics(k TEXT PRIMARY KEY,n INTEGER NOT NULL,latest INTEGER NOT NULL);`);
     if (
       !this.exec("PRAGMA table_info(subs)")
@@ -163,18 +163,22 @@ export class Storage {
         ? (env.QQ_GROUP_MODE ?? "owner_mentions")
         : "off",
       speech_synthesis: hasSpeech(env),
-      group_replies: canReplyGroup(env) && baseAllowed(this),
-      official_channels: this.exec(
-        "SELECT kind,state,count(*) n FROM official_channels WHERE owner=? GROUP BY kind,state",
-        principal(env),
-      ).toArray(),
+      group_replies: canReplyGroup(env),
+      policy: {
+        official: platformAccess(env) ? "platform" : "paired",
+        onebot: "receive_only",
+        status: "worker_only",
+      },
       ready: configured(env),
       subscriptions: subscriptions.length,
-      group_subscriptions: groupEnabled(env)
-        ? subscriptions.filter(({ args }) => args.chat_type !== "direct").length
-        : 0,
+      group_subscriptions:
+        platformAccess(env) || groupEnabled(env)
+          ? subscriptions.filter(({ args }) => args.chat_type !== "direct")
+              .length
+          : 0,
       all_members_subscriptions:
-        groupEnabled(env) && env.QQ_GROUP_MODE === "all"
+        platformAccess(env) ||
+        (groupEnabled(env) && env.QQ_GROUP_MODE === "all")
           ? subscriptions.filter(
               ({ args }) => args.chat_type !== "direct" && !args.user_id,
             ).length
@@ -312,33 +316,39 @@ export class Storage {
           this.count("missing_url");
 
         const owner = principal(env);
-        const ttl = Math.min(
-          60 * minute,
-          Date.parse(evt.timestamp) + 60 * minute - now,
-        );
+        const group = chat !== "direct",
+          window = (group ? 5 : 60) * minute;
+        const ttl = Math.min(window, Date.parse(evt.timestamp) + window - now);
+        const route =
+          evt.data.channel === "official" && object(d.author)
+            ? {
+                target: (group
+                  ? d.group_openid
+                  : d.author.user_openid) as string,
+                original: d.id as string,
+                group,
+              }
+            : undefined;
         if (evt.data.channel === "onebot") {
           this.count("onebot_received");
-          if (
-            ttl > 0 &&
-            evt.data.sender_is_owner === true &&
-            evt.data.chat_type === "direct"
-          )
-            this.put(
-              "ob:reply:" + keyId(env, owner, evt.data.message_id),
-              "0",
-              ttl,
+        } else if (ttl > 0) {
+          if (route) {
+            rememberRoute(this, evt.data.message_id, route, ttl);
+            this.count(
+              group ? "official_group_received" : "official_guest_received",
             );
-        } else if (evt.data.channel !== "official" && ttl > 0) {
-          const replyKey =
-            chat !== "direct"
-              ? baseKey(this, groupReplyKey(env, evt.data.message_id))
-              : "reply:" + keyId(env, owner, evt.data.message_id);
+          }
+          const replyKey = group
+            ? groupReplyKey(env, evt.data.message_id)
+            : "reply:" + keyId(env, owner, evt.data.message_id);
           if (!this.get(replyKey)) this.put(replyKey, "0", ttl);
         }
         for (const a of evt.data.attachments) {
           const ref = a.image_id ?? a.audio_id ?? a.file_id;
-          if (ref && chat !== "direct" && !evt.data.channel)
-            this.put(baseKey(this, groupMediaKey(env, ref)), "1", 60 * minute);
+          if (ref) {
+            if (route) this.put(peerMedia(env, route, ref), "1", 60 * minute);
+            else if (group) this.put(groupMediaKey(env, ref), "1", 60 * minute);
+          }
           if (
             gifs.length < 4 &&
             a.image_id &&
