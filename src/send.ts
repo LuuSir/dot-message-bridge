@@ -17,6 +17,7 @@ import { maySend, sendScope } from "./oauth";
 import { outgoingVoice } from "./speech";
 import type { Storage } from "./storage";
 import { queueReply } from "./onebot";
+import { baseAllowed, baseKey } from "./channels";
 
 const api = "https://api.bot.qq.com";
 const baseFields = {
@@ -210,6 +211,34 @@ async function token(db: Storage): Promise<string> {
   if (age > 0) db.put(k, seal(db.env, k, r.access_token), age * 1000);
   return r.access_token;
 }
+// Internal command replies only. The target and message ID come from the
+// same verified QQ dispatch. They are never supplied by a tool caller.
+export async function passiveText(
+  db: Storage,
+  group: boolean,
+  target: string,
+  id: string,
+  content: string,
+  allowed: () => boolean,
+) {
+  const metric = group ? "official_status" : "official_command";
+  try {
+    const auth = await token(db);
+    if (!allowed()) return;
+    const path =
+      (group ? "/v2/groups/" : "/v2/users/") +
+      encodeURIComponent(target) +
+      "/messages";
+    const result = await call(
+      path,
+      { msg_type: 0, msg_id: id, msg_seq: 1, content },
+      auth,
+    );
+    db.count(metric + (result.id ? "_sent" : "_unknown"));
+  } catch (e) {
+    db.count(metric + (e instanceof QQError ? "_" + e.message : "_failed"));
+  }
+}
 async function upload(base: string, auth: string, media: Image | Buffer) {
   const voice = !("mimeType" in media);
   if (
@@ -254,7 +283,8 @@ export async function sendTool(
       },
     };
   const group = name.startsWith("qq_reply_group");
-  if (group && !canReplyGroup(db.env)) return error("group_replies_disabled");
+  if (group && (!canReplyGroup(db.env) || !baseAllowed(db)))
+    return error("group_replies_disabled");
   if (!object(args) || !sendNames.has(name)) return error("invalid_parameters");
   const image = name.endsWith("_image"),
     voice = name.endsWith("_voice"),
@@ -358,15 +388,22 @@ export async function sendTool(
     return info ? output(info) : error("onebot_reply_unavailable");
   }
   const replyKey = group
-    ? groupReplyKey(db.env, args.message_id)
+    ? baseKey(db, groupReplyKey(db.env, args.message_id))
     : "reply:" + keyId(db.env, owner, args.message_id);
   const available = () =>
     mode === "proactive" ||
-    (db.get(replyKey) !== undefined &&
+    ((!group ||
+      (baseAllowed(db) &&
+        replyKey === baseKey(db, groupReplyKey(db.env, args.message_id)))) &&
+      db.get(replyKey) !== undefined &&
       Number(db.get(replyKey)) < (group ? 5 : 4));
   if (!available()) return error("reply_expired_unknown_or_limit");
   const ref = voice ? args.audio_id : args.image_id;
-  if (group && typeof ref === "string" && !db.get(groupMediaKey(db.env, ref)))
+  if (
+    group &&
+    typeof ref === "string" &&
+    !db.get(baseKey(db, groupMediaKey(db.env, ref)))
+  )
     return error("group_media_required");
   const rate = "send_rate:" + Math.floor(Date.now() / minute);
   const count = Number(db.get(rate) ?? 0);

@@ -32,6 +32,8 @@ import {
   startGroup,
 } from "./group";
 import { ack, normalize } from "./qq";
+import { official } from "./official";
+import { baseAllowed, baseKey } from "./channels";
 export class Storage {
   constructor(
     public state: DurableObjectState,
@@ -45,6 +47,9 @@ export class Storage {
  CREATE INDEX IF NOT EXISTS retry ON deliveries(status,due);
  CREATE INDEX IF NOT EXISTS age ON messages(received);
  CREATE INDEX IF NOT EXISTS ttl ON ephemeral(until_ms);
+ CREATE TABLE IF NOT EXISTS presence(seq INTEGER PRIMARY KEY AUTOINCREMENT,owner TEXT NOT NULL,state TEXT NOT NULL,note TEXT NOT NULL,changed INTEGER NOT NULL,updated INTEGER NOT NULL);
+ CREATE INDEX IF NOT EXISTS presence_owner ON presence(owner,seq);
+ CREATE TABLE IF NOT EXISTS official_channels(owner TEXT NOT NULL,peer TEXT NOT NULL,kind TEXT NOT NULL,ref TEXT NOT NULL,state TEXT NOT NULL,stamp INTEGER NOT NULL,changed INTEGER NOT NULL,PRIMARY KEY(owner,peer),UNIQUE(owner,ref));
  CREATE TABLE IF NOT EXISTS metrics(k TEXT PRIMARY KEY,n INTEGER NOT NULL,latest INTEGER NOT NULL);`);
     if (
       !this.exec("PRAGMA table_info(subs)")
@@ -158,7 +163,11 @@ export class Storage {
         ? (env.QQ_GROUP_MODE ?? "owner_mentions")
         : "off",
       speech_synthesis: hasSpeech(env),
-      group_replies: canReplyGroup(env),
+      group_replies: canReplyGroup(env) && baseAllowed(this),
+      official_channels: this.exec(
+        "SELECT kind,state,count(*) n FROM official_channels WHERE owner=? GROUP BY kind,state",
+        principal(env),
+      ).toArray(),
       ready: configured(env),
       subscriptions: subscriptions.length,
       group_subscriptions: groupEnabled(env)
@@ -215,7 +224,6 @@ export class Storage {
         await this.schedule();
         return ack();
       }
-      if (!groupEnabled(env)) return ack();
       this.del("group:match");
     }
     if (!env.QQ_OPENID) {
@@ -246,12 +254,13 @@ export class Storage {
       /^(?:bind|join)-[\w-]{24}$/.test(d.content.trim())
     )
       return ack();
+    if (await official(this, d, chat)) return ack();
     const images = new Map<string, string>();
     const gifs: string[] = [];
     const voices = new Map<string, VoiceRef>();
     const files = new Map<string, FileRef>();
     const evt = normalize(d, env, images, voices, chat, files);
-    if (!evt || evt.data.message_id.startsWith("ob_")) return ack();
+    if (!evt || /^(?:ob_|of_)/.test(evt.data.message_id)) return ack();
     await this.enqueue(evt, d, chat, images, voices, files, gifs);
     return ack();
   }
@@ -319,17 +328,17 @@ export class Storage {
               "0",
               ttl,
             );
-        } else if (ttl > 0) {
+        } else if (evt.data.channel !== "official" && ttl > 0) {
           const replyKey =
             chat !== "direct"
-              ? groupReplyKey(env, evt.data.message_id)
+              ? baseKey(this, groupReplyKey(env, evt.data.message_id))
               : "reply:" + keyId(env, owner, evt.data.message_id);
           if (!this.get(replyKey)) this.put(replyKey, "0", ttl);
         }
         for (const a of evt.data.attachments) {
           const ref = a.image_id ?? a.audio_id ?? a.file_id;
-          if (ref && chat !== "direct")
-            this.put(groupMediaKey(env, ref), "1", 60 * minute);
+          if (ref && chat !== "direct" && !evt.data.channel)
+            this.put(baseKey(this, groupMediaKey(env, ref)), "1", 60 * minute);
           if (
             gifs.length < 4 &&
             a.image_id &&

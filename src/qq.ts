@@ -397,6 +397,7 @@ export async function qq(
   env: Env,
   dispatch: (d: Obj, chat: Chat) => Promise<Response>,
   mark: (key: string) => void = () => {},
+  relation?: (kind: string, d: Obj) => Promise<Response>,
 ) {
   if (!env.app_id || !env.app_secret)
     return response({ error: "unconfigured" }, 503);
@@ -442,6 +443,14 @@ export async function qq(
     return response({ error: "signature" }, 401);
   }
   if (p.op !== 0 || !object(p.d)) return ack();
+  if (
+    relation &&
+    typeof p.t === "string" &&
+    ["GROUP_ADD_ROBOT", "GROUP_DEL_ROBOT", "FRIEND_ADD", "FRIEND_DEL"].includes(
+      p.t,
+    )
+  )
+    return relation(p.t, p.d);
   const chat = chatKind(p.t, p.d);
   if (!chat) return ack();
   mark(chat === "direct" ? "signed_c2c" : "signed_group");

@@ -123,7 +123,7 @@ export async function readBody(req: Request | Response, limit: number) {
 }
 export type Message = {
   source: "qq";
-  channel?: "onebot";
+  channel?: "onebot" | "official";
   user_id: string;
   message_id: string;
   message_type: number;

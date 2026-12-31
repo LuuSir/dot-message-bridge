@@ -100,7 +100,9 @@ const config = () =>
           }
           if (
             req.url ===
-            "https://api.bot.qq.com/v2/groups/only-test-group/messages"
+              "https://api.bot.qq.com/v2/groups/only-test-group/messages" ||
+            req.url ===
+              "https://api.bot.qq.com/v2/groups/new-test-group/messages"
           ) {
             if (req.headers.get("Authorization") !== "QQBot qq-test-token")
               return new Response(null, { status: 403 }) as never;
@@ -545,8 +547,19 @@ test("workerd + SQLite Durable Object + OAuth + signed subscription and webhook"
           "qq_reply_group_voice",
           "qq_send_voice",
           "qq_read_file",
+          "longlong_update_status",
+          "longlong_status_history",
         ])
           assert.ok(tools.includes(name));
+        assert.equal(
+          (
+            await rpc("tools/call", {
+              name: "longlong_update_status",
+              arguments: { status: "busy", request_id: "readonly-1" },
+            })
+          ).result.isError,
+          true,
+        );
         const files = JSON.parse(events[0].body).data.attachments;
         assert.ok(!events[0].body.includes("files.qq.com"));
         async function read(index: number, opts: Record<string, unknown> = {}) {
@@ -1032,6 +1045,232 @@ test("workerd + SQLite Durable Object + OAuth + signed subscription and webhook"
               delivery: { url: sub.delivery.url, mode: "webhook" },
             });
             assert.equal(outbox.length, official);
+            events.splice(before);
+          },
+        );
+
+        await subtest.test(
+          "official owner-only approvals, signed lifecycle, group status and MCP history",
+          async () => {
+            const before = events.length,
+              sent = outbox.length,
+              grouped = groupOutbox.length;
+            const all = { ...sub, arguments: { source: "qq" } };
+            await rpc("events/subscribe", all);
+            const group = "new-test-group",
+              friend = "new-test-friend";
+            const plain = {
+              message_type: 0,
+              msg_elements: [],
+              attachments: [],
+            };
+            const direct = (id: string, content: string, user = owner) =>
+              qq(id, user, "C2C_MESSAGE_CREATE", { ...plain, content });
+            const ask = (
+              id: string,
+              content = "<@bot> /status",
+              room = group,
+              t = "GROUP_AT_MESSAGE_CREATE",
+            ) =>
+              qq(id, owner, t, {
+                ...plain,
+                content,
+                group_openid: room,
+                author: { member_openid: "another-member" },
+              });
+            const since = Math.floor(Date.now() / 1000) - 15;
+            const lifecycle = (t: string, seconds = 0) =>
+              qq("relation", owner, t, {
+                author: undefined,
+                timestamp: since + seconds,
+                ...(t.startsWith("GROUP")
+                  ? { group_openid: group }
+                  : { openid: friend }),
+              });
+            async function until(check: () => boolean) {
+              for (let i = 0; i < 100 && !check(); i++) await wait(30);
+              assert.ok(check());
+            }
+            let counter = 0;
+            async function admin(content: string) {
+              const id = "admin-" + ++counter;
+              await direct(id, content);
+              await until(() => outbox.some((x) => x.msg_id === id));
+              return outbox.find((x) => x.msg_id === id)!.content as string;
+            }
+            const history = (args = {}) =>
+              send("longlong_status_history", args);
+            const report = (
+              status: string,
+              request_id: string,
+              public_note?: string,
+            ) =>
+              send("longlong_update_status", {
+                status,
+                request_id,
+                public_note,
+              });
+            assert.equal((await history()).current, null);
+            assert.equal((await req("/_relation", "{}")).status, 404);
+            await ask("unknown-group");
+            await direct("unknown-private", "待审批", friend);
+            assert.match(await admin("待审批"), /暂无/);
+            assert.equal(groupOutbox.length, grouped);
+            await ask("prebound", "/status", "only-test-group");
+            await until(() => groupOutbox.length === grouped + 1);
+            assert.match(groupOutbox.at(-1)!.content, /尚未上报/);
+            for (const invalid of [
+              "two\nlines",
+              "@everyone",
+              "<@bot>",
+              "https://invalid",
+              "a".repeat(81),
+            ])
+              assert.equal(
+                (await report("busy", "invalid-1", invalid)).error,
+                "invalid_parameters",
+              );
+            assert.equal(
+              (await report("constructor", "invalid-2")).error,
+              "invalid_parameters",
+            );
+            const a = await report("busy", "status-1", "正在处理");
+            assert.equal(a.changed, true);
+            await wait(35);
+            const b = await report("busy", "status-2", "即将完成");
+            assert.equal(b.changed, false);
+            assert.equal(a.current.changed_at, b.current.changed_at);
+            assert.ok(a.current.updated_at < b.current.updated_at);
+            assert.equal(
+              (await report("busy", "status-2", "即将完成")).duplicate,
+              true,
+            );
+            assert.equal(
+              (await report("idle", "status-2")).error,
+              "request_id_conflict",
+            );
+            assert.equal((await history()).history.length, 1);
+            await lifecycle("GROUP_ADD_ROBOT");
+            await lifecycle("FRIEND_ADD");
+            await lifecycle("FRIEND_ADD");
+            await ask("pending");
+            await direct("premature", "私聊内容", friend);
+            assert.equal(groupOutbox.length, grouped + 1);
+            const list = await admin("待审批");
+            const g = /^群 ([A-F0-9]{10})/m.exec(list)![1],
+              f = /^好友 ([A-F0-9]{10})/m.exec(list)![1];
+            assert.ok(
+              !list.includes(group) &&
+                !list.includes(friend) &&
+                !list.includes("私聊内容"),
+            );
+            await direct("not-owner", "同意 " + g, friend);
+            await ask("pending-again");
+            assert.ok((await admin("待审批")).includes(g));
+            assert.match(await admin("同意 " + g), /已开启/);
+            assert.match(await admin("同意 " + g), /无效/);
+            assert.match(await admin("拒绝 " + f), /已关闭/);
+            await lifecycle("FRIEND_ADD", 1);
+            await direct("denied", "ignored", friend);
+            assert.match(await admin("待审批"), /暂无/);
+            await ask("general", "/status", group, "GROUP_MESSAGE_CREATE");
+            await ask("query");
+            await ask("query");
+            await until(() => groupOutbox.length === grouped + 2);
+            const answer = groupOutbox.at(-1)!;
+            assert.equal(answer.msg_id, "query");
+            assert.equal(answer.msg_seq, 1);
+            assert.match(
+              answer.content,
+              /忙碌\n即将完成\n状态变更 .*?\n最后更新 .*?北京时间/,
+            );
+            assert.ok(!answer.content.includes(g));
+            const c = await report("idle", "status-3");
+            assert.equal(c.current.public_note, "");
+            const page = await history({ limit: 1 });
+            assert.equal(page.history.length, 1);
+            assert.equal(
+              (await history({ before_seq: page.next_before_seq })).history[0]
+                .status,
+              "busy",
+            );
+            assert.match(await admin("状态历史"), /空闲[\s\S]*忙碌/);
+            assert.equal(events.length, before);
+            await ask("ordinary", "hello", group, "GROUP_MESSAGE_CREATE");
+            await until(() => events.length === before + 1);
+            const m = JSON.parse(events.at(-1)!.body).data;
+            assert.equal(m.channel, "official");
+            assert.equal(m.sender_is_owner, false);
+            assert.match(m.group_id, /^ofg_/);
+            assert.equal(
+              (
+                await send("qq_reply_group", {
+                  request_id: "no-cross-group",
+                  message_id: m.message_id,
+                  text: "no",
+                })
+              ).status,
+              "error",
+            );
+            assert.match(await admin("关闭订阅 " + g), /已关闭/);
+            await ask("closed");
+            await lifecycle("GROUP_DEL_ROBOT", 3);
+            await lifecycle("GROUP_ADD_ROBOT", 2);
+            await ask("removed");
+            assert.match(await admin("待审批"), /暂无/);
+            await lifecycle("FRIEND_DEL", 3);
+            await lifecycle("FRIEND_ADD", 4);
+            const next = /^好友 ([A-F0-9]{10})/m.exec(
+              await admin("待审批"),
+            )![1];
+            assert.notEqual(next, f);
+            assert.match(await admin("同意 " + next), /已开启/);
+            await direct("permitted", "hello", friend);
+            await until(() => events.length === before + 2);
+            const directMsg = JSON.parse(events.at(-1)!.body).data;
+            assert.match(directMsg.user_id, /^ofu_/);
+            assert.ok(!JSON.stringify(directMsg).includes(friend));
+            assert.equal(
+              (
+                await send("qq_send_text", {
+                  request_id: "no-cross-peer",
+                  mode: "reply",
+                  message_id: directMsg.message_id,
+                  text: "no",
+                })
+              ).status,
+              "error",
+            );
+            await lifecycle("FRIEND_DEL", 5);
+            await direct("gone", "ignored", friend);
+            const base = "only-test-group";
+            await qq("primary-del", owner, "GROUP_DEL_ROBOT", {
+              group_openid: base,
+              author: undefined,
+              timestamp: since + 7,
+            });
+            await ask("after-del", "/status", base);
+            await qq("primary-add", owner, "GROUP_ADD_ROBOT", {
+              group_openid: base,
+              author: undefined,
+              timestamp: since + 8,
+            });
+            await ask("after-rejoin", "/status", base);
+            const primary = /^原绑定群 ([A-F0-9]{10})/m.exec(
+              await admin("待审批"),
+            )![1];
+            assert.match(await admin("同意 " + primary), /已开启/);
+            await ask("approved-again", "/status", base);
+            await until(() => groupOutbox.length === grouped + 3);
+            assert.equal(groupOutbox.at(-1)!.msg_id, "approved-again");
+            await wait(300);
+            assert.equal(events.length, before + 2);
+            assert.equal(groupOutbox.length, grouped + 3);
+            assert.equal(outbox.length, sent + counter);
+            await rpc("events/unsubscribe", {
+              ...all,
+              delivery: { url: sub.delivery.url, mode: "webhook" },
+            });
             events.splice(before);
           },
         );

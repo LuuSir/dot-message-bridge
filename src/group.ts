@@ -141,7 +141,7 @@ export function matchesFilter(
   )
     return false;
   if (!args.user_id) return true;
-  if (msg.channel === "onebot" && msg.sender_is_owner !== true) return false;
+  if (msg.channel && msg.sender_is_owner !== true) return false;
   return (
     args.user_id === env.QQ_OPENID &&
     (msg.chat_type === "group"

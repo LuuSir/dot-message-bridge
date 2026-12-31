@@ -9,14 +9,16 @@ import { maySend } from "./oauth";
 import { fileDescriptor, fileTool } from "./files";
 import { voiceTool, voiceDescriptor } from "./voice";
 import { imageTool, readDescriptor } from "./media";
+import { current, updateTool, historyTool, presenceTool } from "./presence";
+import { baseAllowed } from "./channels";
 
-const serverInfo = { name: "message-bridge", version: "1.4.0" };
+const serverInfo = { name: "message-bridge", version: "1.5.0" };
 const capabilities = { tools: {}, events: {} };
 const status = {
   name: "bridge_status",
   title: "Check message bridge status",
   description:
-    "Inspect QQ pairing, subscription and delivery counts. Does not return content or credentials.",
+    "Inspect QQ pairing, subscription and delivery counts and the last public self-report. No chat contents or credentials. Update the public status only via longlong_update_status.",
   inputSchema: { type: "object", properties: {}, additionalProperties: false },
   annotations: {
     readOnlyHint: true,
@@ -44,6 +46,8 @@ async function rpc(db: Storage, method: string, p: Obj, grant: string) {
       return {
         tools: [
           status,
+          updateTool,
+          historyTool,
           readDescriptor,
           voiceDescriptor,
           fileDescriptor,
@@ -51,6 +55,13 @@ async function rpc(db: Storage, method: string, p: Obj, grant: string) {
         ],
       };
     case "tools/call":
+      if (p.name === updateTool.name || p.name === historyTool.name)
+        return presenceTool(
+          db,
+          grant,
+          p.name,
+          p.arguments === undefined ? {} : p.arguments,
+        );
       if (typeof p.name === "string" && sendNames.has(p.name))
         return sendTool(db, grant, p.name, p.arguments);
       if (p.name === "qq_read_file") return fileTool(db, p.arguments);
@@ -68,8 +79,10 @@ async function rpc(db: Storage, method: string, p: Obj, grant: string) {
             type: "text",
             text: JSON.stringify({
               ...db.status(),
+              longlong: current(db),
               can_send: maySend(db, grant),
-              can_reply_group: canReplyGroup(db.env) && maySend(db, grant),
+              can_reply_group:
+                canReplyGroup(db.env) && baseAllowed(db) && maySend(db, grant),
             }),
           },
         ],
