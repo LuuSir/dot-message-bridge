@@ -6,7 +6,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { randomBytes, createPrivateKey, sign, createHmac } from "node:crypto";
-import { hash, random } from "../src/common";
+import { hash, random, keyId, principal, type Env } from "../src/common";
 import { setTimeout as wait } from "node:timers/promises";
 const origin = "https://bridge.test",
   owner = "example_openid",
@@ -562,6 +562,8 @@ test("workerd + SQLite Durable Object + OAuth + signed subscription and webhook"
           "qq_read_file",
           "longlong_update_status",
           "longlong_status_history",
+          "qq_group_history",
+          "qq_delivery_failures",
         ])
           assert.ok(tools.includes(name));
         assert.equal(
@@ -948,7 +950,7 @@ test("workerd + SQLite Durable Object + OAuth + signed subscription and webhook"
         );
         await subtest.test(
           "OneBot HMAC relay stays separate from official QQ",
-          async () => {
+          async (onebotTest) => {
             const before = events.length,
               official = outbox.length;
             const hook = "/hooks/napcat",
@@ -1059,6 +1061,242 @@ test("workerd + SQLite Durable Object + OAuth + signed subscription and webhook"
                 "error",
               );
             }
+            await onebotTest.test(
+              "OneBot group image uploads, nested forwards, exact MCP originals and send isolation",
+              async () => {
+                const photo = Buffer.from(png, "base64"),
+                  animationBytes = Buffer.concat([
+                    animation,
+                    Buffer.alloc(420000),
+                  ]);
+                const upload = (
+                  id: string,
+                  slot: number,
+                  bytes: Buffer,
+                  token = "a",
+                ) =>
+                  mf.dispatchFetch(origin + hook + "/image", {
+                    method: "POST",
+                    body: new Uint8Array(bytes),
+                    headers: {
+                      "Content-Type": "application/octet-stream",
+                      Authorization: "Bearer " + token.repeat(48),
+                      "X-Dot2QQ-Channel": "napcat-onebot-experimental",
+                      "X-Dot2QQ-Message": id,
+                      "X-Dot2QQ-Slot": String(slot),
+                    },
+                  });
+                const read = async (image_id: string, mode = "original") =>
+                  (
+                    await rpc("tools/call", {
+                      name: "qq_read_image",
+                      arguments: { image_id, mode },
+                    })
+                  ).result;
+                const id = "7".repeat(64);
+                assert.equal((await upload(id, 0, photo, "b")).status, 403);
+                assert.equal((await upload(id, 24, photo)).status, 422);
+                assert.equal(
+                  (await upload(id, 0, Buffer.from("<html>".repeat(12))))
+                    .status,
+                  415,
+                );
+                assert.equal((await upload(id, 0, photo)).status, 200);
+                assert.equal((await upload(id, 0, photo)).status, 200);
+                assert.equal((await upload(id, 0, animationBytes)).status, 409);
+                const local = {
+                  BRIDGE_KEY: "f0".repeat(32),
+                  app_id: "11111111",
+                  QQ_OPENID: owner,
+                  OWNER_PASSWORD: pass,
+                  PUBLIC_ORIGIN: origin,
+                } as Env;
+                const expected =
+                  "img_" +
+                  keyId(local, "onebot-image", principal(local), id, 0);
+                assert.equal((await read(expected)).isError, true);
+                const postImages = async (id: string, paths: string[]) => {
+                  const start = events.length;
+                  const body = {
+                    ...msg,
+                    kind: "group",
+                    id,
+                    text: "[图片1]",
+                    sender_name: " 小鹿\n测试 ",
+                    images: paths.map((element) => ({
+                      element,
+                      url: "https://test.invalid/signed",
+                      image_id: "not-accepted",
+                    })),
+                  };
+                  assert.deepEqual(await (await relay(hook, body)).json(), {
+                    accepted: true,
+                  });
+                  assert.deepEqual(await (await relay(hook, body)).json(), {
+                    accepted: false,
+                  });
+                  for (let i = 0; i < 40 && events.length === start; i++)
+                    await wait(100);
+                  assert.equal(events.length, start + 1);
+                  const raw = events[start].body;
+                  assert.doesNotMatch(
+                    raw,
+                    /test\.invalid|not-accepted|iVBOR|R0lGOD/,
+                  );
+                  const { data } = JSON.parse(raw);
+                  assert.equal(data.channel, "onebot");
+                  assert.equal(data.sender_name, "小鹿 测试");
+                  assert.equal(data.chat_type, "group");
+                  assert.deepEqual(
+                    data.attachments.map((v: any) => v.element),
+                    paths,
+                  );
+                  return data.attachments;
+                };
+                const single = await postImages(id, ["1"]);
+                assert.equal(single[0].image_id, expected);
+                assert.equal(single[0].size, photo.length);
+                assert.equal(single[0].type, "image/png");
+                assert.equal(
+                  (await read(expected, "preview")).content[0].data,
+                  png,
+                );
+                assert.equal((await upload(id, 0, photo)).status, 409);
+                assert.equal(
+                  (
+                    await send("qq_send_image", {
+                      mode: "proactive",
+                      image_id: expected,
+                      request_id: "onebot-no-reuse",
+                    })
+                  ).reason,
+                  "onebot_receive_only",
+                );
+                const mid = "8".repeat(64);
+                assert.equal(
+                  (await upload(mid, 0, animationBytes)).status,
+                  200,
+                );
+                assert.equal((await upload(mid, 2, photo)).status, 200);
+                const multi = await postImages(mid, [
+                  "1.1.2",
+                  "1.2.1",
+                  "1.2.2.1.1",
+                ]);
+                assert.equal(multi[1].availability, "missing_url");
+                assert.equal(multi[1].image_id, undefined);
+                assert.equal(
+                  new Set([expected, multi[0].image_id, multi[2].image_id])
+                    .size,
+                  3,
+                );
+                assert.equal(multi[0].type, "image/gif");
+                assert.equal(
+                  (await read(multi[0].image_id)).content[0].data,
+                  animationBytes.toString("base64"),
+                );
+                assert.equal(
+                  (await read(multi[2].image_id)).content[0].data,
+                  png,
+                );
+                assert.equal(
+                  JSON.parse(
+                    (await read(multi[0].image_id, "timing")).content[0].text,
+                  ).original_cached,
+                  true,
+                );
+                const last = JSON.parse(events.at(-1)!.body);
+                const group_id = last.data.group_id;
+                const range = {
+                  group_id,
+                  limit: 1,
+                  start_time: last.timestamp,
+                  end_time: new Date(
+                    Date.parse(last.timestamp) + 1000,
+                  ).toISOString(),
+                };
+                const firstPage = await send("qq_group_history", range);
+                assert.equal(firstPage.messages.length, 1);
+                assert.equal(
+                  firstPage.messages[0].message_id,
+                  last.data.message_id,
+                );
+                assert.equal(firstPage.messages[0].event_id, last.eventId);
+                assert.equal(firstPage.messages[0].user_id, last.data.user_id);
+                assert.equal(firstPage.messages[0].sender_name, "小鹿 测试");
+                assert.deepEqual(firstPage.messages[0].attachments, multi);
+                assert.ok(firstPage.next_cursor);
+                const next = { ...range, cursor: firstPage.next_cursor };
+                const secondPage = await send("qq_group_history", next);
+                assert.equal(
+                  secondPage.messages[0].attachments[0].image_id,
+                  expected,
+                );
+                assert.notEqual(
+                  secondPage.messages[0].message_id,
+                  last.data.message_id,
+                );
+                assert.equal(
+                  (await send("qq_group_history", { ...range, limit: 50 }))
+                    .messages.length,
+                  3,
+                );
+                for (const args of [
+                  {},
+                  { ...next, group_id: "ob_group_" + random() },
+                  { ...next, start_time: undefined },
+                  { ...range, limit: 51 },
+                  { ...range, start_time: "2026-02-31T00:00:00Z" },
+                  { group_id: "private" },
+                ])
+                  assert.equal(
+                    (await send("qq_group_history", args)).error,
+                    "invalid_parameters",
+                  );
+                assert.deepEqual(
+                  (
+                    await send("qq_group_history", {
+                      group_id,
+                      end_time: last.timestamp,
+                    })
+                  ).messages,
+                  [],
+                );
+                assert.deepEqual(
+                  (
+                    await send("qq_group_history", {
+                      group_id: "ob_group_" + random(),
+                    })
+                  ).messages,
+                  [],
+                );
+                const activeToken = access;
+                access = original;
+                try {
+                  assert.deepEqual(
+                    (await send("qq_group_history", { group_id })).messages,
+                    [],
+                  );
+                } finally {
+                  access = activeToken;
+                }
+                const bad = {
+                  ...msg,
+                  id: "9".repeat(64),
+                  images: [{ element: "https://test.invalid" }],
+                };
+                assert.equal((await relay(hook, bad)).status, 422);
+                assert.equal(
+                  (
+                    await relay(hook, {
+                      ...bad,
+                      images: Array(25).fill({ element: "1" }),
+                    })
+                  ).status,
+                  422,
+                );
+              },
+            );
             await rpc("events/unsubscribe", {
               ...all,
               delivery: { url: sub.delivery.url, mode: "webhook" },
@@ -1095,7 +1333,7 @@ test("workerd + SQLite Durable Object + OAuth + signed subscription and webhook"
                 ...plain,
                 content,
                 group_openid: room,
-                author: { member_openid: "another-member" },
+                author: { member_openid: "another-member", nickname: "另一位" },
               });
             async function until(check: () => boolean) {
               for (let i = 0; i < 100 && !check(); i++) await wait(30);
@@ -1215,6 +1453,13 @@ test("workerd + SQLite Durable Object + OAuth + signed subscription and webhook"
             assert.equal(first.channel, "official");
             assert.equal(first.sender_is_owner, false);
             assert.match(first.group_id, /^ofg_/);
+            assert.equal(first.sender_name, "另一位");
+            const groupLog = await send("qq_group_history", {
+              group_id: first.group_id,
+            });
+            assert.equal(groupLog.messages.length, 1);
+            assert.equal(groupLog.messages[0].text, first.text);
+            assert.equal(groupLog.messages[0].sender_name, "另一位");
             assert.equal(
               (await reply(first.message_id, "bad-guest-group")).status,
               "error",
@@ -1288,6 +1533,35 @@ test("workerd + SQLite Durable Object + OAuth + signed subscription and webhook"
         for (let i = 0; i < 85 && events.length < 3; i++) await wait(100);
         assert.equal(events.length, 3);
         assert.equal(events[1].body, events[2].body);
+        const event_id = JSON.parse(events[1].body).eventId;
+        const failures = async () =>
+          JSON.parse(
+            (
+              await rpc("tools/call", {
+                name: "qq_delivery_failures",
+                arguments: { event_id },
+              })
+            ).result.content[0].text,
+          ).failures;
+        let list = await failures();
+        for (let i = 0; i < 20 && list[0]?.current_status !== "sent"; i++) {
+          await wait(50);
+          list = await failures();
+        }
+        assert.equal(list.length, 1);
+        assert.equal(list[0].current_status, "sent");
+        assert.equal(list[0].http_status, 503);
+        assert.equal(list[0].attempt, 1);
+        assert.equal(list[0].attempts, 2);
+        assert.equal(list[0].next_retry_at, null);
+        assert.ok(
+          Date.parse(list[0].scheduled_retry_at) >
+            Date.parse(list[0].failed_at),
+        );
+        assert.doesNotMatch(
+          JSON.stringify(list),
+          /https|whsec|msg2|private|问/,
+        );
         assert.notEqual(
           events[1].headers.get("webhook-timestamp"),
           events[2].headers.get("webhook-timestamp"),
@@ -1340,6 +1614,22 @@ test("workerd + SQLite Durable Object + OAuth + signed subscription and webhook"
           assert.equal(result.subscriptions, code === 410 ? 0 : 1);
         }
         deliveryCode = 204;
+        const page = async (args = {}) =>
+          JSON.parse(
+            (
+              await rpc("tools/call", {
+                name: "qq_delivery_failures",
+                arguments: { limit: 1, ...args },
+              })
+            ).result.content[0].text,
+          );
+        const latest = await page();
+        assert.equal(latest.failures[0].http_status, 410);
+        assert.equal(latest.failures[0].current_status, "gone");
+        assert.equal(latest.failures[0].scheduled_retry_at, null);
+        const previous = await page({ cursor: latest.next_cursor });
+        assert.equal(previous.failures[0].http_status, 413);
+        assert.equal(previous.failures[0].current_status, "failed");
         await qq("after-410");
         await wait(200);
         assert.equal(events.length, 5);

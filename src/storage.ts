@@ -17,9 +17,10 @@ import {
   type Obj,
   object,
 } from "./common";
+import { historySchema, keepGroup, purgeHistory } from "./history";
 import type { FileRef } from "./files";
 import type { VoiceRef } from "./voice";
-import { preserveGifs } from "./media";
+import { preserveGifs, retainImage } from "./media";
 import {
   type Chat,
   canReplyGroup,
@@ -51,6 +52,7 @@ export class Storage {
  CREATE TABLE IF NOT EXISTS presence(seq INTEGER PRIMARY KEY AUTOINCREMENT,owner TEXT NOT NULL,state TEXT NOT NULL,note TEXT NOT NULL,changed INTEGER NOT NULL,updated INTEGER NOT NULL);
  CREATE INDEX IF NOT EXISTS presence_owner ON presence(owner,seq);
  CREATE TABLE IF NOT EXISTS metrics(k TEXT PRIMARY KEY,n INTEGER NOT NULL,latest INTEGER NOT NULL);`);
+    this.exec(historySchema);
     if (
       !this.exec("PRAGMA table_info(subs)")
         .toArray()
@@ -108,11 +110,21 @@ export class Storage {
       7 * day,
       day,
     ).one();
-    if (row.at !== null) await this.wake(Math.max(Date.now() + 100, row.at));
+    // Workerd limits a compound SELECT to five terms.
+    const firstFailure = this.exec<{ at: number | null }>(
+      "SELECT MIN(at) at FROM delivery_failures",
+    ).one().at;
+    const next = Math.min(
+      row.at ?? Infinity,
+      firstFailure === null ? Infinity : firstFailure + 7 * day,
+    );
+    if (Number.isFinite(next))
+      await this.wake(Math.max(Date.now() + 100, next));
   }
   purge() {
     const now = Date.now();
     this.txn(() => {
+      purgeHistory(this, now);
       this.exec("DELETE FROM ephemeral WHERE until_ms<=?", now);
       this.exec(
         "DELETE FROM subs WHERE expiry<=? OR owner<>? OR NOT EXISTS (SELECT 1 FROM ephemeral WHERE k='grant:'||grant_id AND until_ms>?)",
@@ -132,15 +144,18 @@ export class Storage {
       this.clearBodies();
     });
   }
-  clearBodies() {
+  clearBodies(event?: string) {
     this.exec(
-      "UPDATE messages SET body=NULL WHERE body IS NOT NULL AND NOT EXISTS (SELECT 1 FROM deliveries WHERE deliveries.event=messages.id AND status='pending')",
+      "UPDATE messages SET body=NULL WHERE " +
+        (event ? "id=? AND " : "") +
+        "body IS NOT NULL AND NOT EXISTS (SELECT 1 FROM group_history h WHERE h.event=messages.id) AND NOT EXISTS (SELECT 1 FROM deliveries WHERE deliveries.event=messages.id AND status='pending')",
+      ...(event ? [event] : []),
     );
   }
   activeSubscriptions() {
     const env = this.env;
-    return this.exec<{ id: string; config: string }>(
-      "SELECT id,config FROM subs WHERE expiry>? AND owner=? AND EXISTS (SELECT 1 FROM ephemeral WHERE k='grant:'||grant_id AND until_ms>?)",
+    return this.exec<{ id: string; config: string; grant_id: string }>(
+      "SELECT id,config,grant_id FROM subs WHERE expiry>? AND owner=? AND EXISTS (SELECT 1 FROM ephemeral WHERE k='grant:'||grant_id AND until_ms>?)",
       Date.now(),
       principal(env),
       Date.now(),
@@ -150,7 +165,7 @@ export class Storage {
         const { args } = unseal<{
           args: { source?: string; user_id?: string; chat_type?: string };
         }>(env, row.id, row.config);
-        return { id: row.id, args };
+        return { id: row.id, args, grant: row.grant_id };
       });
   }
   status() {
@@ -300,6 +315,12 @@ export class Storage {
       );
       this.count(matches.length ? "accepted" : "no_subscription");
       if (matches.length) {
+        keepGroup(
+          this,
+          evt,
+          matches.map((m) => m.grant),
+          now,
+        );
         inspectMedia(this, d);
         if (chat !== "direct")
           this.count(chat === "mention" ? "group_mention" : "group_message");
@@ -344,6 +365,11 @@ export class Storage {
           if (!this.get(replyKey)) this.put(replyKey, "0", ttl);
         }
         for (const a of evt.data.attachments) {
+          if (evt.data.channel === "onebot") {
+            if (a.image_id) retainImage(this, a.image_id, now + 60 * minute);
+            else if (a.type === "image") this.count("onebot_image_missing");
+            continue;
+          }
           const ref = a.image_id ?? a.audio_id ?? a.file_id;
           if (ref) {
             if (route) this.put(peerMedia(env, route, ref), "1", 60 * minute);

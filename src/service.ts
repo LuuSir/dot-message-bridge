@@ -9,6 +9,7 @@ import { maySend } from "./oauth";
 import { fileDescriptor, fileTool } from "./files";
 import { voiceTool, voiceDescriptor } from "./voice";
 import { imageTool, readDescriptor } from "./media";
+import { groupHistory, deliveryFailures, readHistory } from "./history";
 import { current, updateTool, historyTool, presenceTool } from "./presence";
 
 const serverInfo = { name: "message-bridge", version: "1.6.0" };
@@ -47,6 +48,8 @@ async function rpc(db: Storage, method: string, p: Obj, grant: string) {
           status,
           updateTool,
           historyTool,
+          groupHistory,
+          deliveryFailures,
           readDescriptor,
           voiceDescriptor,
           fileDescriptor,
@@ -54,6 +57,13 @@ async function rpc(db: Storage, method: string, p: Obj, grant: string) {
         ],
       };
     case "tools/call":
+      if (p.name === groupHistory.name || p.name === deliveryFailures.name)
+        return readHistory(
+          db,
+          grant,
+          p.name,
+          p.arguments === undefined ? {} : p.arguments,
+        );
       if (p.name === updateTool.name || p.name === historyTool.name)
         return presenceTool(
           db,

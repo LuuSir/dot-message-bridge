@@ -1,5 +1,5 @@
-import { relayAuth } from "../src/onebot";
-import { readBody, response, type Env } from "../src/common";
+import { relayAuth, imageHook, maxImageBytes } from "../src/onebot";
+import { readBody, response, TooLarge, type Env } from "../src/common";
 
 type Secrets = Pick<Env, "ONEBOT_INGRESS"> & {
   BRIDGE_ORIGIN: string;
@@ -16,14 +16,23 @@ export default {
         )
       )
         return response({}, 503);
-      const body = await readBody(req, 49152);
+      const image = path === imageHook;
+      const body = await readBody(req, image ? maxImageBytes : 49152);
       const res = await fetch(env.BRIDGE_ORIGIN + path, {
         method: "POST",
         redirect: "manual",
         body,
         signal: AbortSignal.timeout(8000),
         headers: {
-          "Content-Type": "application/json",
+          "Content-Type": image
+            ? "application/octet-stream"
+            : "application/json",
+          ...(image
+            ? {
+                "X-Dot2QQ-Message": req.headers.get("X-Dot2QQ-Message") ?? "",
+                "X-Dot2QQ-Slot": req.headers.get("X-Dot2QQ-Slot") ?? "",
+              }
+            : {}),
           Authorization: req.headers.get("Authorization")!,
           "X-Dot2QQ-Channel": req.headers.get("X-Dot2QQ-Channel")!,
         },
@@ -31,7 +40,8 @@ export default {
       if (res.status !== 200)
         return response({}, res.status >= 400 ? res.status : 502);
       return response(await res.json());
-    } catch {
+    } catch (e) {
+      if (e instanceof TooLarge) return response({}, 413);
       return response({}, 502);
     }
   },

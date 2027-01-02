@@ -2,6 +2,7 @@ import { Buffer } from "node:buffer";
 import {
   EVENT,
   keyId,
+  senderName,
   minute,
   object,
   readBody,
@@ -173,6 +174,12 @@ export function normalize(
     chat_type: group ? "group" : "direct",
     ...(group
       ? {
+          ...senderName(
+            d.author.card,
+            d.author.nickname,
+            d.author.nick,
+            d.author.username,
+          ),
           sender_is_owner:
             d.author.member_openid === env.QQ_GROUP_MEMBER_OPENID,
           mentioned: chat === "mention",

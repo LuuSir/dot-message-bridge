@@ -1,5 +1,13 @@
 import { Buffer } from "node:buffer";
-import { principal, readBody, unseal, TooLarge, object, seal } from "./common";
+import {
+  principal,
+  readBody,
+  unseal,
+  TooLarge,
+  object,
+  seal,
+  minute,
+} from "./common";
 import { GifError, previewGif } from "./gif";
 import { createHash } from "node:crypto";
 import type { Storage } from "./storage";
@@ -57,6 +65,9 @@ export async function download(
     origin,
     origin === "qq" ? 5 * 1024 * 1024 : 5_000_000,
   );
+  return imageBytes(buf, origin);
+}
+export function imageBytes(buf: Buffer, origin: "qq" | "chatgpt"): Image {
   const mimeType = buf
     .subarray(0, 8)
     .equals(Buffer.from("89504e470d0a1a0a", "hex"))
@@ -99,27 +110,31 @@ function cacheGif(db: Storage, key: string, data: string) {
       .one().n;
     if (used + data.length * 1.34 + 2048 > 48 * 1024 * 1024)
       throw new MediaError("gif_cache_full");
-    const store = (part: string, value: string) => {
-      const k = "gif:" + key + part;
-      db.exec(
-        "INSERT OR REPLACE INTO ephemeral VALUES(?,?,?)",
-        k,
-        seal(db.env, k, value),
-        until,
-      );
-    };
-    const n = Math.ceil(data.length / partSize);
-    for (let i = 0; i < n; i++)
-      store(":" + i, data.slice(i * partSize, (i + 1) * partSize));
-    store("", String(n));
+    const k = "gif:" + key;
+    const n = saveBlocks(db, k, data, until);
+    db.exec(
+      "INSERT OR REPLACE INTO ephemeral VALUES(?,?,?)",
+      k,
+      seal(db.env, k, String(n)),
+      until,
+    );
     db.count("gif_cached");
   });
 }
-function cachedGif(db: Storage, key: string): Image | undefined {
-  const k = "gif:" + key,
-    meta = db.get(k);
-  if (!meta) return;
-  const n = Number(unseal<string>(db.env, k, meta));
+function saveBlocks(db: Storage, k: string, data: string, until: number) {
+  const n = Math.ceil(data.length / partSize);
+  for (let i = 0; i < n; i++) {
+    const part = k + ":" + i;
+    db.exec(
+      "INSERT OR REPLACE INTO ephemeral VALUES(?,?,?)",
+      part,
+      seal(db.env, part, data.slice(i * partSize, (i + 1) * partSize)),
+      until,
+    );
+  }
+  return n;
+}
+function readBlocks(db: Storage, k: string, n: number) {
   const blocks: string[] = [];
   for (let i = 0; i < n; i++) {
     const part = k + ":" + i,
@@ -127,7 +142,88 @@ function cachedGif(db: Storage, key: string): Image | undefined {
     if (!encrypted) throw new MediaError("image_expired_or_not_found");
     blocks.push(unseal<string>(db.env, part, encrypted));
   }
-  return { type: "image", mimeType: "image/gif", data: blocks.join("") };
+  return blocks.join("");
+}
+function cachedGif(db: Storage, key: string): Image | undefined {
+  const k = "gif:" + key,
+    meta = db.get(k);
+  if (!meta) return;
+  return {
+    type: "image",
+    mimeType: "image/gif",
+    data: readBlocks(db, k, Number(unseal<string>(db.env, k, meta))),
+  };
+}
+
+// Stage only authenticated relay bytes. Until a matching subscription accepts
+// the event there is no readable image handle. Never replace a committed image.
+type Original = { mimeType: string; size: number; n: number; digest: string };
+const relayKey = (db: Storage, id: string) =>
+  "obpic:image:" + principal(db.env) + ":" + id;
+export function stagedImage(db: Storage, id: string) {
+  const k = relayKey(db, id),
+    value = db.get(k);
+  return value ? unseal<Original>(db.env, k, value) : undefined;
+}
+export function stageImage(db: Storage, id: string, bytes: Buffer) {
+  const image = imageBytes(bytes, "qq");
+  const digest = createHash("sha256").update(bytes).digest("hex");
+  return db.txn(() => {
+    const previous = stagedImage(db, id);
+    if (previous) return previous.digest === digest;
+    const used = db
+      .exec<{ n: number }>(
+        "SELECT coalesce(sum(CAST(v AS INTEGER)),0) n FROM ephemeral WHERE k GLOB 'obsize:*' AND until_ms>?",
+        Date.now(),
+      )
+      .one().n;
+    const cost = Math.ceil(image.data.length * 1.34) + 2048;
+    if (used + cost > 128 * 1024 * 1024)
+      throw new MediaError("onebot_cache_full");
+    const until = Date.now() + 3 * minute,
+      k = relayKey(db, id);
+    const n = saveBlocks(db, k, image.data, until);
+    db.exec(
+      "INSERT OR REPLACE INTO ephemeral VALUES(?,?,?)",
+      "obsize:" + k,
+      String(cost),
+      until,
+    );
+    db.exec(
+      "INSERT OR REPLACE INTO ephemeral VALUES(?,?,?)",
+      k,
+      seal(db.env, k, {
+        n,
+        digest,
+        mimeType: image.mimeType,
+        size: bytes.length,
+      }),
+      until,
+    );
+    db.count("onebot_image_staged");
+    return true;
+  });
+}
+export function retainImage(db: Storage, id: string, until: number) {
+  const k = relayKey(db, id);
+  const meta = stagedImage(db, id);
+  if (!meta) throw new MediaError("image_expired_or_not_found");
+  db.exec(
+    "UPDATE ephemeral SET until_ms=? WHERE k=? OR k=? OR k GLOB ?",
+    until,
+    k,
+    "obsize:" + k,
+    k + ":*",
+  );
+  const key = k.slice("obpic:".length);
+  db.exec(
+    "INSERT INTO ephemeral VALUES(?,?,?)",
+    key,
+    seal(db.env, key, "onebot"),
+    until,
+  );
+  db.count("onebot_image_received");
+  db.count("image_received");
 }
 export async function readImage(db: Storage, id: unknown): Promise<Image> {
   if (typeof id !== "string" || !/^img_[\w-]{43}$/.test(id))
@@ -135,9 +231,17 @@ export async function readImage(db: Storage, id: unknown): Promise<Image> {
   const key = "image:" + principal(db.env) + ":" + id;
   const saved = db.get(key);
   if (!saved) throw new MediaError("image_expired_or_not_found");
+  const ref = unseal<string>(db.env, key, saved);
+  if (ref === "onebot") {
+    const meta = stagedImage(db, id);
+    if (!meta) throw new MediaError("image_expired_or_not_found");
+    const data = readBlocks(db, relayKey(db, id), meta.n);
+    db.count("onebot_image_read");
+    return { type: "image", mimeType: meta.mimeType, data };
+  }
   const cached = cachedGif(db, key);
   if (cached) return cached;
-  const image = await download(unseal<string>(db.env, key, saved), "qq");
+  const image = await download(ref, "qq");
   if (!db.get(key)) throw new MediaError("image_expired_or_not_found");
   if (image.mimeType === "image/gif") {
     const other = cachedGif(db, key);
@@ -247,9 +351,9 @@ export async function imageTool(db: Storage, args: unknown) {
       ...timing,
       original_bytes: bytes.length,
       sha256: createHash("sha256").update(bytes).digest("hex"),
-      original_cached: !!db.get(
-        "gif:image:" + principal(db.env) + ":" + args.image_id,
-      ),
+      original_cached:
+        !!stagedImage(db, args.image_id as string) ||
+        !!db.get("gif:image:" + principal(db.env) + ":" + args.image_id),
       original_mode: "original",
     };
     db.count(png ? "gif_preview" : "gif_timing");

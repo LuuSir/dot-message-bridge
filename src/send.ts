@@ -11,7 +11,13 @@ import {
   unseal,
   type Obj,
 } from "./common";
-import { download, mediaFailure, readImage, type Image } from "./media";
+import {
+  download,
+  mediaFailure,
+  readImage,
+  stagedImage,
+  type Image,
+} from "./media";
 import { canReplyGroup, groupReplyKey, groupMediaKey } from "./group";
 import { maySend, sendScope } from "./oauth";
 import { outgoingVoice } from "./speech";
@@ -386,6 +392,7 @@ export async function sendTool(
   if (!available()) return error("reply_expired_unknown_or_limit");
   const ref = voice ? args.audio_id : args.image_id;
   if (typeof ref === "string") {
+    if (image && stagedImage(db, ref)) return error("onebot_receive_only");
     if (route && !db.get(peerMedia(db.env, route, ref)))
       return error("peer_media_required");
     if (!route && group && !db.get(groupMediaKey(db.env, ref)))

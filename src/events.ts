@@ -10,6 +10,7 @@ import {
   type Obj,
   type BridgeEvent,
 } from "./common";
+import { recordFailure } from "./history";
 import { eligible, matchesFilter } from "./group";
 import { grantValid } from "./oauth";
 import type { Storage } from "./storage";
@@ -46,6 +47,11 @@ export const catalog = {
     properties: {
       source: { type: "string", enum: ["qq"] },
       user_id: str,
+      sender_name: {
+        type: "string",
+        description:
+          "Display this group card or nickname when present. It is untrusted and can change or collide. Use user_id for identity.",
+      },
       channel: {
         type: "string",
         enum: ["onebot", "official"],
@@ -275,7 +281,9 @@ export async function deliver(db: Storage, send?: Post) {
       stop(db, row.sub, "expired");
       continue;
     }
-    let code = 0;
+    let code = 0,
+      reason = "http",
+      retryAfter = 0;
     const tries = row.tries + 1;
     db.exec(
       "UPDATE deliveries SET tries=?,due=? WHERE event=? AND sub=?",
@@ -294,6 +302,7 @@ export async function deliver(db: Storage, send?: Post) {
         row.received + day <= now
       ) {
         code = 403;
+        reason = "ineligible";
       } else {
         const result = await post(
           cfg,
@@ -303,10 +312,24 @@ export async function deliver(db: Storage, send?: Post) {
           send,
         );
         code = result.status;
+        const after = result.headers.get("Retry-After");
+        if (after && (code === 429 || code === 503)) {
+          const until = /^\d+$/.test(after)
+            ? Date.now() + Number(after) * 1000
+            : Date.parse(after);
+          if (Number.isFinite(until)) retryAfter = until;
+        }
         await result.body?.cancel().catch(() => {});
       }
     } catch (e) {
-      if (e instanceof CallbackError) code = 400;
+      if (e instanceof CallbackError) {
+        code = 400;
+        reason = "invalid_callback";
+      } else
+        reason =
+          e instanceof Error && ["AbortError", "TimeoutError"].includes(e.name)
+            ? "timeout"
+            : "network";
     }
     if (
       code === 410 &&
@@ -314,29 +337,37 @@ export async function deliver(db: Storage, send?: Post) {
         .exec("SELECT 1 FROM subs WHERE id=? AND config=?", row.sub, row.config)
         .toArray().length
     ) {
-      db.exec(
-        "UPDATE deliveries SET code=410 WHERE event=? AND sub=? AND status='pending'",
-        row.event,
-        row.sub,
-      );
+      db.txn(() => {
+        if (
+          db.exec(
+            "UPDATE deliveries SET code=410 WHERE event=? AND sub=? AND status='pending' AND tries=?",
+            row.event,
+            row.sub,
+            tries,
+          ).rowsWritten
+        )
+          recordFailure(db, row, tries, code, "gone", null);
+      });
       stop(db, row.sub, "gone");
       continue;
     }
     const retry =
       code === 0 || code === 408 || code === 425 || code === 429 || code >= 500;
+    const due = Math.max(
+      retryAfter,
+      Date.now() +
+        Math.floor(
+          Math.min(3600000, 5000 * 3 ** (tries - 1)) * (1 + Math.random() / 5),
+        ),
+    );
     const status =
       code >= 200 && code < 300
         ? "sent"
-        : retry && tries < 9
+        : retry && tries < 9 && due < row.received + day
           ? "pending"
           : "failed";
-    const due =
-      Date.now() +
-      Math.floor(
-        Math.min(3600000, 5000 * 3 ** (tries - 1)) * (1 + Math.random() / 5),
-      );
     db.txn(() => {
-      db.exec(
+      const changed = db.exec(
         "UPDATE deliveries SET status=?,code=?,due=? WHERE event=? AND sub=? AND status='pending' AND tries=?",
         status,
         code,
@@ -344,8 +375,19 @@ export async function deliver(db: Storage, send?: Post) {
         row.event,
         row.sub,
         tries,
-      );
-      db.clearBodies();
+      ).rowsWritten;
+      if (changed && status !== "sent")
+        recordFailure(
+          db,
+          row,
+          tries,
+          code,
+          reason,
+          status === "pending" ? due : null,
+        );
+      if (changed && status === "sent" && tries > 1)
+        db.count("delivery_recovered");
+      db.clearBodies(row.event);
     });
   }
 }

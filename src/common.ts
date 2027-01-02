@@ -121,10 +121,20 @@ export async function readBody(req: Request | Response, limit: number) {
   }
   return Buffer.concat(chunks);
 }
+// Display only. Never use user-controlled labels as routing or authorization keys.
+export function senderName(...values: unknown[]) {
+  for (const v of values) {
+    if (typeof v !== "string") continue;
+    const label = v.replace(/[\p{Cc}\u202a-\u202e\u2066-\u2069]/gu, " ").trim();
+    if (label) return { sender_name: Array.from(label).slice(0, 64).join("") };
+  }
+  return {};
+}
 export type Message = {
   source: "qq";
   channel?: "onebot" | "official";
   user_id: string;
+  sender_name?: string;
   message_id: string;
   message_type: number;
   chat_type?: "direct" | "group";

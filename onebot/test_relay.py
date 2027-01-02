@@ -1,6 +1,8 @@
 """Local HTTP test with ephemeral ports, synthetic signed data and mocked QQ."""
 
+import base64
 import hmac
+import queue
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -44,6 +46,12 @@ class TestRelay(TestCase):
         ):
             server.cfg = dict(self.cfg, host="test.invalid")
 
+            server.jobs = queue.Queue(maxsize=32)
+            consumer = Thread(
+                target=relay.deliver, args=(server.jobs, server.cfg), daemon=True
+            )
+            consumer.start()
+
             def run():
                 server.db = relay.connect()
                 try:
@@ -84,6 +92,9 @@ class TestRelay(TestCase):
             finally:
                 server.shutdown()
                 thread.join()
+                server.jobs.put(None)
+                consumer.join(timeout=3)
+                self.assertFalse(consumer.is_alive())
             api.assert_not_called()
             self.assertEqual(remote.call_count, 2)
             self.assertEqual(
@@ -92,7 +103,7 @@ class TestRelay(TestCase):
             )
             self.assertEqual(
                 set(remote.call_args.args[1]),
-                {"text", "id", "time", "kind", "peer", "sender"},
+                {"text", "id", "time", "kind", "peer", "sender", "images"},
             )
             self.assertNotIn(b"synthetic-only", relay.STATE.read_bytes())
 
@@ -159,6 +170,189 @@ class TestRelay(TestCase):
                 (1,),
             )
             api.assert_not_called()
+            db.close()
+
+    def test_group_images_and_forward(self):
+        png = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        )
+        direct = {
+            "type": "image",
+            "data": {
+                "url": "http://multimedia.nt.qq.com.cn/download?rkey=example&amp;x=1"
+            },
+        }
+        file = {"type": "image", "data": {"file": "1234567890ABCDEF.png"}}
+        forward = {"type": "forward", "data": {"id": "123456789012345678"}}
+        fallback = {"type": "forward", "data": {"id": "record-2"}}
+        inline = {
+            "type": "forward",
+            "data": {
+                "content": [
+                    {"sender": {"nickname": "private"}, "message": [direct, forward]}
+                ]
+            },
+        }
+
+        def mock_api(cfg, path, value):
+            if path == "/get_image" and value == "1234567890ABCDEF.png":
+                data = {"base64": base64.b64encode(png).decode()}
+            elif path == "/get_forward_msg" and value == forward["data"]["id"]:
+                data = {"messages": [{"message": [file, fallback]}]}
+            elif path == "/get_forward_msg" and value == "record-2":
+                data = {
+                    "message": [
+                        {"type": "node", "data": {"content": [], "message": [direct]}}
+                    ]
+                }
+            else:
+                raise AssertionError()
+            return {"retcode": 0, "data": data}
+
+        with (
+            TemporaryDirectory() as tmp,
+            mock.patch.object(relay, "STATE", Path(tmp) / "db"),
+            mock.patch.object(relay, "api", side_effect=mock_api) as api,
+            mock.patch.object(
+                relay, "remote", return_value={"accepted": True}
+            ) as remote,
+            mock.patch.object(relay, "upload") as upload,
+            mock.patch.object(relay.http.client, "HTTPSConnection") as https,
+        ):
+            response = https.return_value.getresponse.return_value
+            response.status = 200
+            response.length = len(png)
+            response.read.return_value = png
+            db = relay.connect()
+            cfg = dict(self.cfg, host="mock.invalid")
+            for i, (parts, paths) in enumerate(
+                [
+                    ([direct], ["1"]),
+                    ([direct, self.body["message"][0], file, direct], ["1", "3", "4"]),
+                    ([inline], ["1.1.1", "1.1.2.1.1", "1.1.2.1.2.1.1"]),
+                ]
+            ):
+                e = dict(
+                    self.body,
+                    message_type="group",
+                    group_id=20001,
+                    message_id=i,
+                    sender={
+                        "card": "  群名片  " if i == 0 else " ",
+                        "nickname": "昵称",
+                    },
+                    message=parts,
+                )
+                relay.process(db, cfg, e)
+                relay.process(db, cfg, e)
+                body = remote.call_args.args[1]
+                self.assertEqual(body["kind"], "group")
+                self.assertEqual(body["sender_name"], "群名片" if i == 0 else "昵称")
+                self.assertEqual(body["images"], [{"element": path} for path in paths])
+                for token in (
+                    "url",
+                    "rkey",
+                    "example",
+                    "base64",
+                    "1234567890",
+                    "private",
+                    "20001",
+                ):
+                    self.assertNotIn(token, json.dumps(body))
+                self.assertEqual(
+                    [c.args[1:] for c in upload.call_args_list],
+                    [(body["id"], slot, png) for slot in range(len(paths))],
+                )
+                upload.reset_mock()
+            self.assertEqual(remote.call_count, 3)
+            self.assertEqual(api.call_count, 4)
+            https.assert_called_with("multimedia.nt.qq.com.cn", timeout=7)
+            https.return_value.request.assert_called_with(
+                "GET", "/download?rkey=example&x=1"
+            )
+            db.close()
+            self.assertNotIn(b"rkey", relay.STATE.read_bytes())
+
+    def test_limits_and_partial_failure(self):
+        fwd = {"type": "forward", "data": {"id": "loop"}}
+        img = {"type": "image", "data": {}}
+        with (
+            TemporaryDirectory() as tmp,
+            mock.patch.object(relay, "STATE", Path(tmp) / "db"),
+            mock.patch.object(
+                relay, "get_data", return_value={"messages": [fwd, img]}
+            ) as api,
+            mock.patch.object(
+                relay, "remote", return_value={"accepted": True}
+            ) as remote,
+            mock.patch.object(relay, "upload") as upload,
+            mock.patch.object(relay, "original", side_effect=[ValueError(), b"second"]),
+        ):
+            db = relay.connect()
+            cfg = dict(self.cfg, host="mock.invalid")
+            relay.process(db, cfg, dict(self.body, message=[fwd, img]))
+            body = remote.call_args.args[1]
+            self.assertTrue(body["truncated"])
+            self.assertEqual(body["images"], [{"element": "1.2"}, {"element": "2"}])
+            api.assert_called_once()
+            upload.assert_called_once_with(cfg, body["id"], 1, b"second")
+            _, images, truncated = relay.parse_segments(
+                db, cfg, [img] * 300, time.monotonic() + 2
+            )
+            self.assertEqual(len(images), 24)
+            self.assertTrue(truncated)
+            db.close()
+
+    def test_untrusted_images(self):
+        with (
+            mock.patch.object(relay.http.client, "HTTPSConnection") as https,
+            mock.patch.object(relay, "post") as post,
+        ):
+            for url in (
+                "file:///etc/passwd",
+                "https://127.0.0.1/a",
+                "https://qpic.cn.evil.com/a",
+                "https://evil.com@gchat.qpic.cn/a",
+                "https://gchat.qpic.cn:3000/a",
+                "https://gchat.qpic.cn/a\r\nx:y",
+            ):
+                with self.assertRaises(ValueError):
+                    relay.original(self.cfg, {"url": url, "file": url})
+            for path in ("../abc.png", "/tmp/file", "base64://abc"):
+                with self.assertRaises(ValueError):
+                    relay.api(self.cfg, "/get_image", path)
+            post.assert_not_called()
+            https.assert_not_called()
+            for status, length in [(302, 32), (200, relay.MAX_IMAGE + 1)]:
+                res = https.return_value.getresponse.return_value
+                res.status = status
+                res.length = length
+                with self.assertRaises(ValueError):
+                    relay.cdn_bytes("https://gchat.qpic.cn/a")
+                res.read.assert_not_called()
+            with self.assertRaises(ValueError):
+                relay.checked_bytes(b"<html>" * 10)
+
+    def test_transient_worker_error_reuses_message_id(self):
+        with (
+            TemporaryDirectory() as tmp,
+            mock.patch.object(relay, "STATE", Path(tmp) / "db"),
+            mock.patch.object(relay.time, "sleep"),
+            mock.patch.object(
+                relay,
+                "remote",
+                side_effect=[relay.Retryable(), TimeoutError(), {"accepted": True}],
+            ) as remote,
+        ):
+            db = relay.connect()
+            relay.process(db, dict(self.cfg, host="mock.invalid"), self.body)
+            self.assertEqual(remote.call_count, 3)
+            self.assertEqual(
+                len({call.args[1]["id"] for call in remote.call_args_list}), 1
+            )
+            self.assertEqual(
+                dict(db.execute("SELECT k,n FROM stats"))["worker_retry"], 2
+            )
             db.close()
 
     def test_worker_only(self):
